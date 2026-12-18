@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -11,11 +12,22 @@ import (
 var t0 = time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 
 type fakeHost struct {
+	mu  sync.Mutex
 	t   time.Time
 	err error
 }
 
-func (h *fakeHost) Now() (time.Time, error) { return h.t, h.err }
+func (h *fakeHost) Now() (time.Time, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.t, h.err
+}
+
+func (h *fakeHost) setErr(err error) {
+	h.mu.Lock()
+	h.err = err
+	h.mu.Unlock()
+}
 
 type fakeSys struct {
 	t     time.Time
@@ -95,9 +107,8 @@ func TestRunLogsSyncOnceAndErrorsOncePerMinute(t *testing.T) {
 	ticks := make(chan time.Time)
 	k := &Keeper{
 		Host: host, Sys: sys,
-		Log:     func(s string) { lines = append(lines, s) },
-		tick:    ticks,
-		wallNow: func() time.Time { return now },
+		Log:  func(s string) { lines = append(lines, s) },
+		tick: ticks,
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -106,7 +117,7 @@ func TestRunLogsSyncOnceAndErrorsOncePerMinute(t *testing.T) {
 		ticks <- now
 		now = now.Add(5 * time.Second)
 	}
-	host.err = ErrStale
+	host.setErr(ErrStale)
 	for i := 0; i < 5; i++ {
 		ticks <- now
 		now = now.Add(5 * time.Second)

@@ -30,8 +30,7 @@ type Keeper struct {
 	Log   func(string)
 
 	// Set by tests.
-	tick    <-chan time.Time
-	wallNow func() time.Time
+	tick <-chan time.Time
 }
 
 // Tick makes one correction and returns the offset it saw.
@@ -66,10 +65,6 @@ func (k *Keeper) Run(ctx context.Context) {
 	if log == nil {
 		log = func(string) {}
 	}
-	wall := k.wallNow
-	if wall == nil {
-		wall = time.Now
-	}
 	tick := k.tick
 	if tick == nil {
 		every := k.Every
@@ -83,11 +78,11 @@ func (k *Keeper) Run(ctx context.Context) {
 
 	synced := false
 	var lastErrLog time.Time
-	step := func() {
+	step := func(now time.Time) {
 		off, stepped, err := k.correct()
 		switch {
 		case err != nil:
-			if now := wall(); lastErrLog.IsZero() || now.Sub(lastErrLog) >= errLogEvery {
+			if lastErrLog.IsZero() || now.Sub(lastErrLog) >= errLogEvery {
 				lastErrLog = now
 				log(fmt.Sprintf("host clock: %v", err))
 			}
@@ -100,14 +95,14 @@ func (k *Keeper) Run(ctx context.Context) {
 	}
 
 	if k.tick == nil {
-		step()
+		step(time.Now())
 	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-tick:
-			step()
+		case now := <-tick:
+			step(now)
 		}
 	}
 }
