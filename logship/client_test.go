@@ -4,10 +4,13 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/siikanen/gokrazy-azure/imds"
 )
 
 // fakeIngest records requests and answers with the given statuses in turn.
@@ -35,10 +38,13 @@ func fakeIngest(t *testing.T, statuses []int, retryAfter string, got *[][]Record
 
 func newClient(t *testing.T, ingest *httptest.Server) *Client {
 	calls := 0
-	imds := fakeIMDS(t, &calls, time.Hour, time.Now) // from token_test.go; checks client_id "cid"
-	t.Cleanup(imds.Close)
+	meta := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		fmt.Fprintf(w, `{"access_token":"tok%d","expires_on":"%d"}`, calls, time.Now().Add(time.Hour).Unix())
+	}))
+	t.Cleanup(meta.Close)
 	return &Client{Endpoint: ingest.URL, DCR: "dcr-1", Stream: "Custom-T_CL", HTTP: ingest.Client(),
-		Tokens: &TokenSource{IMDS: imds.URL, ClientID: "cid", HTTP: imds.Client(), Now: time.Now}}
+		Tokens: &imds.TokenSource{IMDS: meta.URL, Resource: imds.ResourceMonitor, ClientID: "cid", HTTP: meta.Client(), Now: time.Now}}
 }
 
 func TestClient_Sends(t *testing.T) {

@@ -1,8 +1,11 @@
-package logship
+// Package imds gets managed identity tokens from Azure's instance metadata
+// service.
+package imds
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,10 +15,20 @@ import (
 	"time"
 )
 
-// TokenSource gets an Azure Monitor token for the VM's managed identity from
-// IMDS and caches it until 5 minutes before it expires.
+// DefaultURL is where IMDS listens on every Azure VM.
+const DefaultURL = "http://169.254.169.254"
+
+// Resources a token can be asked for.
+const (
+	ResourceMonitor  = "https://monitor.azure.com"
+	ResourceKeyVault = "https://vault.azure.net"
+)
+
+// TokenSource gets a token for Resource from IMDS for the VM's managed
+// identity and caches it until 5 minutes before it expires.
 type TokenSource struct {
-	IMDS     string // e.g. http://169.254.169.254
+	IMDS     string // e.g. DefaultURL
+	Resource string // required
 	ClientID string // optional: picks one of several user-assigned identities
 	HTTP     *http.Client
 	Now      func() time.Time
@@ -33,7 +46,10 @@ func (s *TokenSource) Token(ctx context.Context) (string, error) {
 	if s.token != "" && s.Now().Add(5*time.Minute).Before(s.expires) {
 		return s.token, nil
 	}
-	q := url.Values{"api-version": {"2018-02-01"}, "resource": {"https://monitor.azure.com"}}
+	if s.Resource == "" {
+		return "", errors.New("imds token: no resource")
+	}
+	q := url.Values{"api-version": {"2018-02-01"}, "resource": {s.Resource}}
 	if s.ClientID != "" {
 		q.Set("client_id", s.ClientID)
 	}

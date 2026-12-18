@@ -171,8 +171,9 @@ knowledge.
 | `cmd/azureready` | Sends Azure the ready report at boot (above) |
 | `cmd/logship` | Receives every service's syslog and sends it to Azure Monitor, as uid 2003 |
 | `datadisk` | Finds the disk at SCSI LUN 0 on Azure's data disk controllers, checks it is blank, formats (ext4) and mounts it |
+| `imds` | Gets managed identity tokens from IMDS, for Azure Monitor or Key Vault |
 | `kmsg` | Writes lines to the kernel log, so they reach the serial console (Azure's boot diagnostics) |
-| `logship` | Syslog parsing, the buffer, the IMDS token and the Logs Ingestion API client |
+| `logship` | Syslog parsing, the buffer and the Logs Ingestion API client |
 | `privdrop` | Starts a child process as an unprivileged uid, keeping only the capabilities asked for |
 | `tools/fakemonitor` | Stands in for IMDS and the Logs Ingestion API in a QEMU boot check |
 

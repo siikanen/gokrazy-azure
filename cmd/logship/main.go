@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/siikanen/gokrazy-azure/imds"
 	"github.com/siikanen/gokrazy-azure/kmsg"
 	"github.com/siikanen/gokrazy-azure/logship"
 	"github.com/siikanen/gokrazy-azure/privdrop"
@@ -107,7 +108,7 @@ func run(c config) {
 	hc := &http.Client{Timeout: 30 * time.Second}
 	client := &logship.Client{
 		Endpoint: c.endpoint, DCR: c.dcr, Stream: c.stream, HTTP: hc,
-		Tokens: &logship.TokenSource{IMDS: c.imds, ClientID: c.clientID, HTTP: hc, Now: time.Now},
+		Tokens: &imds.TokenSource{IMDS: c.imds, Resource: imds.ResourceMonitor, ClientID: c.clientID, HTTP: hc, Now: time.Now},
 	}
 	sleep := func(ctx context.Context, d time.Duration) {
 		select {

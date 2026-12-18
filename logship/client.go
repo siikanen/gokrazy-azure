@@ -11,12 +11,14 @@ import (
 	"net/url"
 	"strconv"
 	"time"
+
+	"github.com/siikanen/gokrazy-azure/imds"
 )
 
 // Client sends batches to the Azure Monitor Logs Ingestion API.
 type Client struct {
 	Endpoint, DCR, Stream string
-	Tokens                *TokenSource
+	Tokens                *imds.TokenSource
 	HTTP                  *http.Client
 }
 
