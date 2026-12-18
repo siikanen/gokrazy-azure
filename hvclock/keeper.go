@@ -2,6 +2,7 @@ package hvclock
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -33,11 +34,19 @@ type Keeper struct {
 	tick <-chan time.Time
 }
 
-// Tick makes one correction and returns the offset it saw.
+// Tick makes one correction and returns the offset it saw. A failure of
+// Sys.Set is returned as "clock_settime: <err>", of Sys.Slew as
+// "adjtimex: <err>".
 func (k *Keeper) Tick() (time.Duration, error) {
 	off, _, err := k.correct()
 	return off, err
 }
+
+// sysError is a failure to correct the system clock, as opposed to a
+// failure to read the host's.
+type sysError struct{ error }
+
+func (e sysError) Unwrap() error { return e.error }
 
 // correct reports the offset and whether it stepped the clock.
 func (k *Keeper) correct() (off time.Duration, stepped bool, err error) {
@@ -52,14 +61,23 @@ func (k *Keeper) correct() (off time.Duration, stepped bool, err error) {
 	}
 	switch {
 	case abs >= stepThreshold:
-		return off, true, k.Sys.Set(host)
+		if err := k.Sys.Set(host); err != nil {
+			return off, true, sysError{fmt.Errorf("clock_settime: %w", err)}
+		}
+		return off, true, nil
 	case abs >= slewThreshold:
-		return off, false, k.Sys.Slew(off)
+		if err := k.Sys.Slew(off); err != nil {
+			return off, false, sysError{fmt.Errorf("adjtimex: %w", err)}
+		}
+		return off, false, nil
 	}
 	return off, false, nil
 }
 
-// Run calls Tick every Every until ctx ends, and once at the start.
+// Run calls Tick every Every until ctx ends, and once at the start. It logs
+// "host clock: <err>" when the host's clock cannot be read and
+// "system clock: <err>" when the system clock cannot be corrected, together
+// at most once a minute.
 func (k *Keeper) Run(ctx context.Context) {
 	log := k.Log
 	if log == nil {
@@ -84,7 +102,11 @@ func (k *Keeper) Run(ctx context.Context) {
 		case err != nil:
 			if lastErrLog.IsZero() || now.Sub(lastErrLog) >= errLogEvery {
 				lastErrLog = now
-				log(fmt.Sprintf("host clock: %v", err))
+				which := "host clock"
+				if errors.As(err, new(sysError)) {
+					which = "system clock"
+				}
+				log(fmt.Sprintf("%s: %v", which, err))
 			}
 		case !synced:
 			synced = true

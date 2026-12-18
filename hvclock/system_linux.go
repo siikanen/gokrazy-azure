@@ -1,3 +1,5 @@
+// Supports 64-bit Linux only: unix.Timex.Offset is an int32 on 32-bit.
+
 package hvclock
 
 import (
@@ -15,12 +17,18 @@ func readPTP(f *os.File) (time.Time, error) {
 	clockid := int32((^int(f.Fd()) << 3) | 3)
 	var ts unix.Timespec
 	if err := unix.ClockGettime(clockid, &ts); err != nil {
-		if errors.Is(err, unix.ESTALE) {
-			return time.Time{}, ErrStale
-		}
-		return time.Time{}, fmt.Errorf("hvclock: clock_gettime: %w", err)
+		return time.Time{}, readErr(err)
 	}
 	return time.Unix(ts.Unix()), nil
+}
+
+// readErr maps an error of clock_gettime on the PTP clock: ESTALE is
+// ErrStale.
+func readErr(err error) error {
+	if errors.Is(err, unix.ESTALE) {
+		return ErrStale
+	}
+	return fmt.Errorf("hvclock: clock_gettime: %w", err)
 }
 
 type realSystemClock struct{}

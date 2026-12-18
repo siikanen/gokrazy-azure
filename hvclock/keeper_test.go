@@ -33,16 +33,17 @@ type fakeSys struct {
 	t     time.Time
 	sets  []time.Time
 	slews []time.Duration
+	err   error // returned by Set and Slew
 }
 
 func (s *fakeSys) Now() time.Time { return s.t }
 func (s *fakeSys) Set(t time.Time) error {
 	s.sets = append(s.sets, t)
-	return nil
+	return s.err
 }
 func (s *fakeSys) Slew(d time.Duration) error {
 	s.slews = append(s.slews, d)
-	return nil
+	return s.err
 }
 
 func tick(t *testing.T, delta time.Duration) (*fakeSys, *fakeHost, time.Duration) {
@@ -96,6 +97,62 @@ func TestTickOnStaleHostChangesNothing(t *testing.T) {
 	}
 	if len(sys.slews) != 0 || len(sys.sets) != 0 {
 		t.Errorf("sets=%v slews=%v", sys.sets, sys.slews)
+	}
+}
+
+func TestTickOnImplausibleHostChangesNothing(t *testing.T) {
+	sys := &fakeSys{t: t0}
+	_, err := plausible(time.Date(2185, 7, 21, 0, 0, 0, 0, time.UTC))
+	k := &Keeper{Host: &fakeHost{err: err}, Sys: sys}
+	if _, err := k.Tick(); !errors.Is(err, ErrImplausible) {
+		t.Fatalf("err = %v, want ErrImplausible", err)
+	}
+	if len(sys.slews) != 0 || len(sys.sets) != 0 {
+		t.Errorf("sets=%v slews=%v", sys.sets, sys.slews)
+	}
+}
+
+func TestTickNamesTheFailingSystemCall(t *testing.T) {
+	boom := errors.New("boom")
+	for _, c := range []struct {
+		delta time.Duration
+		want  string
+	}{
+		{3 * time.Second, "clock_settime: boom"},
+		{100 * time.Millisecond, "adjtimex: boom"},
+	} {
+		sys := &fakeSys{t: t0, err: boom}
+		k := &Keeper{Host: &fakeHost{t: t0.Add(c.delta)}, Sys: sys}
+		_, err := k.Tick()
+		if err == nil || err.Error() != c.want || !errors.Is(err, boom) {
+			t.Errorf("offset %v: err = %v, want %q", c.delta, err, c.want)
+		}
+	}
+}
+
+func TestRunLogsSystemAndHostErrorsApartOncePerMinute(t *testing.T) {
+	sys := &fakeSys{t: t0, err: errors.New("boom")}
+	host := &fakeHost{t: t0.Add(3 * time.Second)}
+	var lines []string
+	ticks := make(chan time.Time)
+	k := &Keeper{
+		Host: host, Sys: sys,
+		Log:  func(s string) { lines = append(lines, s) },
+		tick: ticks,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { k.Run(ctx); close(done) }()
+	ticks <- t0                      // Set fails: logged
+	ticks <- t0.Add(5 * time.Second) // Set fails: within the minute
+	host.setErr(ErrStale)
+	ticks <- t0.Add(30 * time.Second) // host fails: within the minute
+	ticks <- t0.Add(time.Minute)      // host fails: logged
+	cancel()
+	<-done
+	want := []string{"system clock: clock_settime: boom", "host clock: " + ErrStale.Error()}
+	if len(lines) != len(want) || lines[0] != want[0] || lines[1] != want[1] {
+		t.Fatalf("lines = %q, want %q", lines, want)
 	}
 }
 

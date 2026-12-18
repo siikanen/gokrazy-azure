@@ -219,7 +219,13 @@ the `hv_utils` driver exposes it as a read-only PTP clock named `hyperv`.
 and `Keeper` corrects the system clock every 5 s: an offset of 500 ms or more
 is stepped, 1 ms up to 500 ms is slewed, less is left alone. When the host's
 last sample is over 10 minutes old the kernel answers `ESTALE`, which is
-`ErrStale`; nothing is changed then. Setting the clock needs `CAP_SYS_TIME`.
+`ErrStale`; nothing is changed then. Before the host's first sample arrives
+the clock reads a date in 2185 with no error, so a time before 2025 or in
+2100 or later is `ErrImplausible`, and nothing is changed either. `Keeper.Run`
+logs `host clock: <error>` when the host's clock cannot be read and
+`system clock: <error>` when `clock_settime` or `adjtimex` fails, together at
+most once a minute. Setting the clock needs `CAP_SYS_TIME`. Only 64-bit Linux
+is supported.
 
 Not yet run on an Azure VM: only the device lookup and the correction logic
 are tested, with fakes.

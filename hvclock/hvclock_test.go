@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func writeClock(t *testing.T, root, ptp, name string) {
@@ -39,5 +40,29 @@ func TestFindWithoutHyperv(t *testing.T) {
 	writeClock(t, root, "ptp0", "KVM virtual PTP\n")
 	if _, err := Find(root); !errors.Is(err, ErrNoClock) {
 		t.Fatalf("kvm only: err = %v, want ErrNoClock", err)
+	}
+}
+
+func TestPlausible(t *testing.T) {
+	lo := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	hi := time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		t  time.Time
+		ok bool
+	}{
+		{lo.Add(-time.Nanosecond), false},
+		{lo, true},
+		{hi.Add(-time.Nanosecond), true},
+		{hi, false},
+		{time.Date(2185, 7, 21, 23, 34, 33, 0, time.UTC), false}, // as read before the host's first sample
+		{time.Unix(0, 0), false},
+	} {
+		got, err := plausible(c.t)
+		switch {
+		case c.ok && (err != nil || !got.Equal(c.t)):
+			t.Errorf("plausible(%v) = %v, %v; want it back", c.t, got, err)
+		case !c.ok && !errors.Is(err, ErrImplausible):
+			t.Errorf("plausible(%v): err = %v, want ErrImplausible", c.t, err)
+		}
 	}
 }
