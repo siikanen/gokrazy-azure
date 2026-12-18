@@ -172,10 +172,13 @@ knowledge.
 | `cmd/logship` | Receives every service's syslog and sends it to Azure Monitor, as uid 2003 |
 | `datadisk` | Finds the disk at SCSI LUN 0 on Azure's data disk controllers, checks it is blank, formats (ext4) and mounts it |
 | `imds` | Gets managed identity tokens from IMDS, for Azure Monitor or Key Vault |
+| `keyvault` | A `crypto.Signer` over an EC key that stays in Azure Key Vault, and creating such keys |
+| `keyvault/kvfake` | Stands in for IMDS and Key Vault in tests, with one key |
 | `kmsg` | Writes lines to the kernel log, so they reach the serial console (Azure's boot diagnostics) |
 | `logship` | Syslog parsing, the buffer and the Logs Ingestion API client |
 | `privdrop` | Starts a child process as an unprivileged uid, keeping only the capabilities asked for |
 | `tools/fakemonitor` | Stands in for IMDS and the Logs Ingestion API in a QEMU boot check |
+| `tools/fakevault` | Serves `keyvault/kvfake` for a QEMU boot check |
 
 ### The data disk (`datadisk`)
 
@@ -263,6 +266,30 @@ In QEMU, run `tools/fakemonitor` on the host and pass `logship`
 `-endpoint=http://10.0.2.2:PORT -dcr=dcr-test -imds-url=http://10.0.2.2:PORT`
 with any `-stream`: it hands out a fake token and writes every record it
 gets to `-out` as JSON lines.
+
+### Key Vault signer (`keyvault`)
+
+`Client.Signer` reads a key's public half once and returns a
+`crypto.Signer` that signs through Key Vault's REST API (version 7.4), so
+the private key never leaves the vault. It works with `crypto/x509` and
+anything else that takes a `crypto.Signer`. Only EC keys on P-256, P-384 or
+P-521 are supported, and the key version must be given: a signer never
+follows a key to a newer version. Each signature is checked against the
+public key before it is returned. `Client.CreateECKey` creates a
+non-exportable HSM key (`EC-HSM`) for signing.
+
+Tokens come from `imds.TokenSource` with `imds.ResourceKeyVault` on a VM,
+or `keyvault.StaticToken` for a token from
+`az account get-access-token --resource https://vault.azure.net`. The
+identity needs the **Key Vault Crypto User** role on the key to sign (and
+**Key Vault Crypto Officer** to create keys). A 401 gets a fresh token and
+one more try; 429 and 5xx are retried 4 times (1, 2, 4, 8 s, or what
+`Retry-After` says); anything else fails at once.
+
+In QEMU, run `tools/fakevault -key FILE` on the host (port 18444; the
+P-384 key in `FILE` is created when missing) and point both the IMDS URL and
+the vault URL at `http://10.0.2.2:18444`. It serves the key as
+`root-ca`, version `fake0001`, to the token `fake-token`.
 
 ## Building on this repository
 
