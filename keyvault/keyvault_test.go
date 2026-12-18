@@ -223,6 +223,57 @@ func TestSignGivesUpAfterFourRetries(t *testing.T) {
 	}
 }
 
+func TestSignRefusesARetryAfterBeyondItsBudget(t *testing.T) {
+	fake := kvfake.New(testKey)
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	var s sleeps
+	signer := newSigner(t, client(srv, &s))
+	fake.FailSign(1, 429, "3600")
+	_, err := signer.Sign(rand.Reader, digest384("x"), crypto.SHA384)
+	if err == nil || !strings.Contains(err.Error(), "wait of 3600 seconds") || !strings.Contains(err.Error(), "budget") {
+		t.Errorf("err = %v", err)
+	}
+	if len(s) != 0 || fake.SignCount() != 1 {
+		t.Errorf("sleeps = %v, SignCount = %d", s, fake.SignCount())
+	}
+}
+
+func TestSignHonoursRetryAfterWithinASetBudget(t *testing.T) {
+	fake := kvfake.New(testKey)
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	var s sleeps
+	c := client(srv, &s)
+	c.SignTimeout = 10 * time.Second
+	signer := newSigner(t, c)
+	fake.FailSign(1, 503, "9")
+	if _, err := signer.Sign(rand.Reader, digest384("x"), crypto.SHA384); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(s, sleeps{9 * time.Second}) {
+		t.Errorf("sleeps = %v", s)
+	}
+}
+
+func TestSignStopsBackingOffAtItsBudget(t *testing.T) {
+	fake := kvfake.New(testKey)
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	var s sleeps
+	c := client(srv, &s)
+	c.SignTimeout = 5 * time.Second
+	signer := newSigner(t, c)
+	fake.FailSign(10, 503, "")
+	_, err := signer.Sign(rand.Reader, digest384("x"), crypto.SHA384)
+	if err == nil || !strings.Contains(err.Error(), "wait of 8 seconds") {
+		t.Errorf("err = %v", err)
+	}
+	if !reflect.DeepEqual(s, sleeps{time.Second, 2 * time.Second, 4 * time.Second}) || fake.SignCount() != 4 {
+		t.Errorf("sleeps = %v, SignCount = %d", s, fake.SignCount())
+	}
+}
+
 func TestSignRejectsASignatureFromAnotherKey(t *testing.T) {
 	fake := kvfake.New(testKey)
 	srv := httptest.NewServer(fake)

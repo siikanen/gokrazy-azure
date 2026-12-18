@@ -315,7 +315,10 @@ or `keyvault.StaticToken` for a token from
 identity needs the **Key Vault Crypto User** role on the key to sign (and
 **Key Vault Crypto Officer** to create keys). A 401 gets a fresh token and
 one more try; 429 and 5xx are retried 4 times (1, 2, 4, 8 s, or what
-`Retry-After` says); anything else fails at once.
+`Retry-After` says); anything else fails at once. One `Sign` takes at most
+`Client.SignTimeout` (60 s by default), retries included: when a wait would
+go past it, `Sign` fails at once instead of waiting. Any `Sign` error is safe
+to retry later.
 
 In QEMU, run `tools/fakevault -key FILE` on the host (port 18444; the
 P-384 key in `FILE` is created when missing) and point both the IMDS URL and

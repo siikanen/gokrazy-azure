@@ -46,6 +46,10 @@ type Client struct {
 	Tokens  TokenSource
 	HTTP    *http.Client                         // nil means a client with a 30 s timeout
 	Sleep   func(context.Context, time.Duration) // nil means a real sleep
+
+	// SignTimeout is the total time one Sign call may take, including
+	// retries and the waits between them. Zero means 60 s.
+	SignTimeout time.Duration
 }
 
 // VaultURL is the base URL of the vault called name.
@@ -58,12 +62,19 @@ const retries = 4
 // attemptTimeout bounds each request of a Sign, which has no context.
 const attemptTimeout = 30 * time.Second
 
+// defaultSignTimeout bounds a whole Sign when SignTimeout is zero.
+const defaultSignTimeout = 60 * time.Second
+
 var defaultHTTP = &http.Client{Timeout: 30 * time.Second}
 
 // call sends body (if not nil) as JSON to {BaseURL}/keys/{p}, retrying as
 // described on Signer, and decodes the answer into out. attempt, when not
-// zero, bounds each request.
+// zero, bounds each request. When ctx has a deadline, a wait that would end
+// after it fails at once instead.
 func (c *Client) call(ctx context.Context, method, p string, body, out any, attempt time.Duration) error {
+	if c.Tokens == nil {
+		return errors.New("keyvault: Client.Tokens is nil")
+	}
 	var payload []byte
 	if body != nil {
 		var err error
@@ -90,8 +101,17 @@ func (c *Client) call(ctx context.Context, method, p string, body, out any, atte
 			continue
 		case (status == http.StatusTooManyRequests || status >= 500) && try < retries:
 			d := wait
+			asked := false
 			if s, err := strconv.Atoi(retryAfter); err == nil && s >= 0 {
-				d = time.Duration(s) * time.Second
+				d, asked = time.Duration(s)*time.Second, true
+			}
+			if deadline, ok := ctx.Deadline(); ok && d > time.Until(deadline) {
+				if asked {
+					return fmt.Errorf("keyvault: %s: %d %s: Key Vault asked for a wait of %d seconds, beyond the signing budget",
+						what, status, http.StatusText(status), int(d/time.Second))
+				}
+				return fmt.Errorf("keyvault: %s: %d %s: a wait of %d seconds before retrying is beyond the signing budget",
+					what, status, http.StatusText(status), int(d/time.Second))
 			}
 			c.sleep(ctx, d)
 			if err := ctx.Err(); err != nil {
@@ -206,8 +226,15 @@ func (k jwk) publicKey() (*ecdsa.PublicKey, error) {
 // empty, or when the key is not an EC key on P-256, P-384 or P-521.
 //
 // Every request carries a token from c.Tokens. A 401 answer invalidates the
-// token and is retried once; 429 and 5xx answers are retried up to 4 times;
-// any other status fails at once.
+// token and is retried once; 429 and 5xx answers are retried up to 4 times,
+// after 1, 2, 4 and 8 s or what Retry-After asks; any other status fails at
+// once. Transport errors and errors getting a token are not retried.
+//
+// The returned signer's Sign takes at most c.SignTimeout (60 s when zero),
+// retries and waits included, and each request at most 30 s of that. When
+// Key Vault asks for a wait beyond what is left, Sign fails at once rather
+// than wait. Any error from Sign is safe to retry later: nothing is signed
+// that the caller does not get back.
 func (c *Client) Signer(ctx context.Context, key KeyRef) (crypto.Signer, error) {
 	if key.Name == "" || key.Version == "" {
 		return nil, errors.New("keyvault: a key name and version are required")
@@ -226,7 +253,9 @@ func (c *Client) Signer(ctx context.Context, key KeyRef) (crypto.Signer, error) 
 
 // CreateECKey creates an HSM key: kty "EC-HSM", the given curve ("P-384"),
 // key_ops ["sign","verify"], attributes.exportable false. It returns the
-// new version.
+// new version. A 5xx answer is retried, so a create that worked but was
+// answered with an error can leave an extra key version behind; the version
+// returned is the one whose create succeeded.
 func (c *Client) CreateECKey(ctx context.Context, name, curve string) (KeyRef, crypto.PublicKey, error) {
 	req := map[string]any{
 		"kty":        "EC-HSM",
