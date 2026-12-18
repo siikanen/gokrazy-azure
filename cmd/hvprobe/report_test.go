@@ -31,7 +31,10 @@ func fakeRoot(t *testing.T, files map[string]string, dirs ...string) string {
 
 func TestReportOnHyperV(t *testing.T) {
 	root := fakeRoot(t,
-		map[string]string{"proc/sys/kernel/osrelease": "7.3.8\n"},
+		map[string]string{
+			"proc/sys/kernel/osrelease":     "7.3.8\n",
+			"sys/class/ptp/ptp0/clock_name": "hyperv\n",
+		},
 		"sys/bus/vmbus/devices/a", "sys/bus/vmbus/devices/b", "sys/bus/vmbus/devices/c",
 		"sys/block/loop0", "sys/block/loop7", "sys/block/ram0", "sys/block/zram0", "sys/block/sda", "sys/block/sdb",
 		"sys/class/net/eth0", "sys/class/net/lo",
@@ -41,6 +44,7 @@ func TestReportOnHyperV(t *testing.T) {
 		"hvprobe: vmbus 3 devices",
 		"hvprobe: block sda sdb",
 		"hvprobe: net eth0 lo",
+		"hvprobe: ptp hyperv",
 		"hvprobe: ready",
 	}
 	if got := Report(root); !slices.Equal(got, want) {
@@ -55,6 +59,7 @@ func TestReportWithoutVMBus(t *testing.T) {
 		"hvprobe: vmbus absent",
 		"hvprobe: block nvme0n1",
 		"hvprobe: net none",
+		"hvprobe: ptp none",
 		"hvprobe: ready",
 	}
 	if got := Report(root); !slices.Equal(got, want) {
@@ -73,5 +78,15 @@ func TestReportOnlyVirtualBlockDevices(t *testing.T) {
 	root := fakeRoot(t, nil, "sys/block/loop0", "sys/block/ram0")
 	if got := Report(root)[2]; got != "hvprobe: block none" {
 		t.Errorf("block line = %q, want %q", got, "hvprobe: block none")
+	}
+}
+
+func TestReportPTPClocks(t *testing.T) {
+	root := fakeRoot(t, map[string]string{
+		"sys/class/ptp/ptp0/clock_name": "KVM virtual PTP\n",
+		"sys/class/ptp/ptp1/clock_name": "hyperv\n",
+	})
+	if got := Report(root)[4]; got != "hvprobe: ptp KVM virtual PTP, hyperv" {
+		t.Errorf("ptp line = %q", got)
 	}
 }

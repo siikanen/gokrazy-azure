@@ -37,6 +37,7 @@ case ${1:-} in
         kernel/drivers/pci/controller/pci-hyperv.ko \
         kernel/drivers/pci/controller/pci-hyperv-intf.ko \
         kernel/drivers/net/ethernet/microsoft/mana/mana.ko \
+        kernel/drivers/ptp/ptp.ko \
         kernel/drivers/net/virtio_net.ko \
         kernel/drivers/nvme/host/nvme.ko; do
         grep -qxF -- "$ko" "${builtin[0]}" || missing+=("$ko")

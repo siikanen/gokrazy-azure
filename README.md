@@ -52,8 +52,11 @@ Don't build it in CI either: gok prints the URL with the password in it.
 ## What the checks prove
 
 - **`scripts/check-kernel.sh built`**: the Hyper-V bus, disk, network, utility,
-  PCI and MANA drivers are built into the kernel (not modules: gokrazy loads
-  none by itself), and upstream's virtio and NVMe drivers are still there.
+  PCI and MANA drivers and the PTP clock driver (`CONFIG_PTP_1588_CLOCK`,
+  which `hvclock` needs for the host's `hyperv` clock) are built into the
+  kernel (not modules: gokrazy loads none by itself), and upstream's virtio
+  and NVMe drivers are still there. `check-kernel.sh config` checks the
+  option in the vendored config text, including PTP.
   It catches options the kernel's `olddefconfig` drops without an error.
 - **`scripts/check-vhd.sh`**: the VHD is fixed-size with a whole number of MiB,
   as Azure requires for upload.
@@ -113,6 +116,12 @@ az vm boot-diagnostics get-boot-log -g RG -n VM | jq -r .
   the VM is alive and shut it down cleanly.
 - `hvprobe: vmbus 12 devices`, then `hvprobe: ready` once and no restarts.
   The VM stayed at "Provisioning succeeded" and running.
+
+**Not yet observed:** `hvprobe` also prints `hvprobe: ptp <names>`, the name
+of every PTP clock. On Azure the expected line is `hvprobe: ptp hyperv`
+(possibly with other names too); that is what `hvclock` follows. The Azure
+test above predates this line, so it has not been seen on Azure yet. In QEMU
+it shows whatever QEMU offers, or `none`.
 
 **Not shown:** whether `eth0` got an address. gokrazy's DHCP client does not
 log to the serial console, and without an Azure agent Azure does not show

@@ -29,8 +29,28 @@ func Report(root string) []string {
 		"hvprobe: vmbus " + vmbus,
 		"hvprobe: block " + listOrNone(root, "sys/block", "loop", "ram", "zram"),
 		"hvprobe: net " + listOrNone(root, "sys/class/net"),
+		"hvprobe: ptp " + ptpClocks(root),
 		"hvprobe: ready",
 	}
+}
+
+// ptpClocks joins the clock_name of every PTP clock, or returns "none". On
+// Azure one of them is "hyperv", the host's clock that hvclock follows.
+func ptpClocks(root string) string {
+	all, _ := entries(root, "sys/class/ptp")
+	var names []string
+	for _, n := range all {
+		if !strings.HasPrefix(n, "ptp") {
+			continue
+		}
+		if b, err := os.ReadFile(filepath.Join(root, "sys/class/ptp", n, "clock_name")); err == nil {
+			names = append(names, strings.TrimSpace(string(b)))
+		}
+	}
+	if len(names) == 0 {
+		return "none"
+	}
+	return strings.Join(names, ", ")
 }
 
 // entries returns the sorted names in root/dir.
