@@ -212,10 +212,16 @@ func (k jwk) publicKey() (*ecdsa.PublicKey, error) {
 	x, errX := base64.RawURLEncoding.DecodeString(k.X)
 	y, errY := base64.RawURLEncoding.DecodeString(k.Y)
 	size := (cv.curve.Params().BitSize + 7) / 8
-	if errX != nil || errY != nil || len(x) != size || len(y) != size {
+	if errX != nil || errY != nil || len(x) > size || len(y) > size {
 		return nil, fmt.Errorf("keyvault: bad %s point", k.Crv)
 	}
-	pub, err := ecdsa.ParseUncompressedPublicKey(cv.curve, append(append([]byte{4}, x...), y...))
+	// A coordinate may come without its leading zero bytes: pad it back to
+	// the curve's size. ParseUncompressedPublicKey checks the point.
+	pt := make([]byte, 1+2*size)
+	pt[0] = 4
+	copy(pt[1+size-len(x):1+size], x)
+	copy(pt[1+2*size-len(y):], y)
+	pub, err := ecdsa.ParseUncompressedPublicKey(cv.curve, pt)
 	if err != nil {
 		return nil, fmt.Errorf("keyvault: %w", err)
 	}
@@ -266,6 +272,9 @@ func (c *Client) CreateECKey(ctx context.Context, name, curve string) (KeyRef, c
 	var b struct{ Key jwk }
 	if err := c.call(ctx, "POST", url.PathEscape(name)+"/create", req, &b, 0); err != nil {
 		return KeyRef{}, nil, err
+	}
+	if b.Key.Crv != curve {
+		return KeyRef{}, nil, fmt.Errorf("keyvault: created a key on %q, asked for %q", b.Key.Crv, curve)
 	}
 	pub, err := b.Key.publicKey()
 	if err != nil {

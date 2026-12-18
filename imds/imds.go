@@ -27,23 +27,35 @@ const (
 // TokenSource gets a token for Resource from IMDS for the VM's managed
 // identity and caches it until 5 minutes before it expires.
 type TokenSource struct {
-	IMDS     string // e.g. DefaultURL
-	Resource string // required
-	ClientID string // optional: picks one of several user-assigned identities
-	HTTP     *http.Client
-	Now      func() time.Time
+	IMDS     string           // empty means DefaultURL
+	Resource string           // required
+	ClientID string           // optional: picks one of several user-assigned identities
+	HTTP     *http.Client     // nil means a client with a 10 s timeout
+	Now      func() time.Time // nil means time.Now
 
 	mu      sync.Mutex
 	token   string
 	expires time.Time
 }
 
+var defaultHTTP = &http.Client{Timeout: 10 * time.Second}
+
 // Token returns the cached token, fetching a new one when needed. The lock is
 // held across the fetch so concurrent callers share one request.
 func (s *TokenSource) Token(ctx context.Context) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.token != "" && s.Now().Add(5*time.Minute).Before(s.expires) {
+	now, base, hc := s.Now, s.IMDS, s.HTTP
+	if now == nil {
+		now = time.Now
+	}
+	if base == "" {
+		base = DefaultURL
+	}
+	if hc == nil {
+		hc = defaultHTTP
+	}
+	if s.token != "" && now().Add(5*time.Minute).Before(s.expires) {
 		return s.token, nil
 	}
 	if s.Resource == "" {
@@ -53,12 +65,12 @@ func (s *TokenSource) Token(ctx context.Context) (string, error) {
 	if s.ClientID != "" {
 		q.Set("client_id", s.ClientID)
 	}
-	req, err := http.NewRequestWithContext(ctx, "GET", s.IMDS+"/metadata/identity/oauth2/token?"+q.Encode(), nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", base+"/metadata/identity/oauth2/token?"+q.Encode(), nil)
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("Metadata", "true")
-	resp, err := s.HTTP.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("imds token: %w", err)
 	}

@@ -90,3 +90,41 @@ func TestTokenWithoutResourceFails(t *testing.T) {
 		t.Errorf("err = %v, requests = %d", err, calls)
 	}
 }
+
+func TestTokenDefaultsForNilHTTPAndNow(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `{"access_token":"tok","expires_on":"%d"}`, time.Now().Add(time.Hour).Unix())
+	}))
+	defer srv.Close()
+	ts := &TokenSource{IMDS: srv.URL, Resource: ResourceKeyVault}
+	if tok, err := ts.Token(context.Background()); err != nil || tok != "tok" {
+		t.Fatalf("tok %q, err %v", tok, err)
+	}
+	if tok, err := ts.Token(context.Background()); err != nil || tok != "tok" { // from the cache
+		t.Fatalf("cached: tok %q, err %v", tok, err)
+	}
+	if defaultHTTP.Timeout != 10*time.Second {
+		t.Errorf("default timeout %v", defaultHTTP.Timeout)
+	}
+}
+
+// roundTrip answers every request with a token and records its URL.
+type roundTrip struct{ url string }
+
+func (rt *roundTrip) RoundTrip(r *http.Request) (*http.Response, error) {
+	rt.url = r.URL.String()
+	rec := httptest.NewRecorder()
+	fmt.Fprintf(rec, `{"access_token":"tok","expires_on":"%d"}`, time.Now().Add(time.Hour).Unix())
+	return rec.Result(), nil
+}
+
+func TestTokenEmptyIMDSMeansDefaultURL(t *testing.T) {
+	rt := &roundTrip{}
+	ts := &TokenSource{Resource: ResourceKeyVault, HTTP: &http.Client{Transport: rt}}
+	if _, err := ts.Token(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(rt.url, DefaultURL+"/metadata/identity/oauth2/token?") {
+		t.Errorf("asked %s", rt.url)
+	}
+}

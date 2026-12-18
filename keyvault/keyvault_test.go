@@ -221,6 +221,9 @@ func TestSignGivesUpAfterFourRetries(t *testing.T) {
 	if !reflect.DeepEqual(s, sleeps{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}) {
 		t.Errorf("sleeps = %v", s)
 	}
+	if n := fake.SignCount(); n != 5 {
+		t.Errorf("SignCount = %d, want 5", n)
+	}
 }
 
 func TestSignRefusesARetryAfterBeyondItsBudget(t *testing.T) {
@@ -346,5 +349,112 @@ func TestForbiddenIsNotRetried(t *testing.T) {
 	_, err := signer.Sign(rand.Reader, digest384("x"), crypto.SHA384)
 	if err == nil || !strings.Contains(err.Error(), "403") || len(s) != 0 {
 		t.Errorf("err = %v, sleeps = %v", err, s)
+	}
+}
+
+func TestNilTokensIsAnError(t *testing.T) {
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests++ }))
+	defer srv.Close()
+	c := &keyvault.Client{BaseURL: srv.URL, HTTP: srv.Client()}
+	_, err := c.Signer(context.Background(), ref)
+	if err == nil || !strings.Contains(err.Error(), "Tokens") || requests != 0 {
+		t.Errorf("Signer: err = %v, requests = %d", err, requests)
+	}
+	_, _, err = c.CreateECKey(context.Background(), kvfake.KeyName, "P-384")
+	if err == nil || !strings.Contains(err.Error(), "Tokens") || requests != 0 {
+		t.Errorf("CreateECKey: err = %v, requests = %d", err, requests)
+	}
+}
+
+// keyServer answers every request with a KeyBundle for crv with the given
+// coordinates.
+func keyServer(crv string, x, y []byte) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b64 := base64.RawURLEncoding.EncodeToString
+		json.NewEncoder(w).Encode(map[string]any{"key": map[string]any{
+			"kid": "https://v.vault.azure.net/keys/" + kvfake.KeyName + "/" + kvfake.Version,
+			"kty": "EC-HSM", "crv": crv, "x": b64(x), "y": b64(y),
+		}})
+	}))
+}
+
+// coords returns key's X and Y at full length.
+func coords(t *testing.T, key *ecdsa.PublicKey) (x, y []byte) {
+	t.Helper()
+	pt, err := key.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := (len(pt) - 1) / 2
+	return pt[1 : 1+n], pt[1+n:]
+}
+
+func TestPublicKeyWithAShortCoordinate(t *testing.T) {
+	// Find a key whose X or Y starts with a zero byte, as Key Vault may send
+	// without it.
+	var key *ecdsa.PrivateKey
+	var x, y []byte
+	for i := 0; ; i++ {
+		k, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if x, y = coords(t, &k.PublicKey); x[0] == 0 || y[0] == 0 {
+			key = k
+			break
+		}
+		if i > 100000 {
+			t.Fatal("no key with a leading zero byte")
+		}
+	}
+	short := func(b []byte) []byte {
+		if b[0] == 0 {
+			return b[1:]
+		}
+		return b
+	}
+	srv := keyServer("P-384", short(x), short(y))
+	defer srv.Close()
+	s, err := client(srv, new(sleeps)).Signer(context.Background(), ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pub, ok := s.Public().(*ecdsa.PublicKey); !ok || !pub.Equal(&key.PublicKey) {
+		t.Errorf("Public() = %v", s.Public())
+	}
+}
+
+func TestPublicKeyWithALongCoordinateFails(t *testing.T) {
+	x, y := coords(t, &testKey.PublicKey)
+	srv := keyServer("P-384", append([]byte{0}, x...), y)
+	defer srv.Close()
+	if _, err := client(srv, new(sleeps)).Signer(context.Background(), ref); err == nil || !strings.Contains(err.Error(), "point") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestPublicKeyOffTheCurveFails(t *testing.T) {
+	x, y := coords(t, &testKey.PublicKey)
+	y = append([]byte(nil), y...)
+	y[len(y)-1] ^= 1
+	srv := keyServer("P-384", x, y)
+	defer srv.Close()
+	if _, err := client(srv, new(sleeps)).Signer(context.Background(), ref); err == nil {
+		t.Error("Signer accepted a point off the curve")
+	}
+}
+
+func TestCreateECKeyChecksTheCurve(t *testing.T) {
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x, y := coords(t, &k.PublicKey)
+	srv := keyServer("P-256", x, y)
+	defer srv.Close()
+	_, _, err = client(srv, new(sleeps)).CreateECKey(context.Background(), kvfake.KeyName, "P-384")
+	if err == nil || !strings.Contains(err.Error(), "P-256") {
+		t.Errorf("err = %v", err)
 	}
 }
