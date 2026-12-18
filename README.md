@@ -329,7 +329,9 @@ to retry later.
 In QEMU, run `tools/fakevault -key FILE` on the host (port 18444; the
 P-384 key in `FILE` is created when missing) and point both the IMDS URL and
 the vault URL at `http://10.0.2.2:18444`. It serves the key as
-`root-ca`, version `fake0001`, to the token `fake-token`.
+`root-ca`, version `fake0001`, to the token `fake-token`, and like the real
+services it refuses a token request for another resource and a Key Vault
+request with an `api-version` other than 7.4.
 
 ## Building on this repository
 

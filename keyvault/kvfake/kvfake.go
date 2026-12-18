@@ -25,6 +25,9 @@ const (
 // Fake serves IMDS's token route and Key Vault's get, sign and create
 // routes for one key. Get and sign answer for any key name at Version;
 // create answers with the one key, at Version, for any name.
+// As the real services do, it answers 400 to a token request whose resource
+// is not https://vault.azure.net and to a Key Vault request whose
+// api-version is not 7.4, and 401 to a Key Vault request without the token.
 type Fake struct {
 	key   *ecdsa.PrivateKey
 	other *ecdsa.PrivateKey // signs when WrongKey is on
@@ -59,24 +62,25 @@ func New(key *ecdsa.PrivateKey) *Fake {
 	}
 	f.other = other
 	f.mux.HandleFunc("GET /metadata/identity/oauth2/token", f.token)
-	f.mux.HandleFunc("GET /keys/{name}/{version}", f.authed(f.get))
+	f.mux.HandleFunc("GET /keys/{name}/{version}", apiVersion(f.authed(f.get)))
 	f.mux.HandleFunc("POST /keys/{name}/{version}/sign", f.sign)
-	f.mux.HandleFunc("POST /keys/{name}/create", f.authed(f.create))
+	f.mux.HandleFunc("POST /keys/{name}/create", apiVersion(f.authed(f.create)))
 	return f
 }
 
 func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) { f.mux.ServeHTTP(w, r) }
 
-// SignCount is the number of sign requests received, failed ones included.
+// SignCount is the number of sign requests received, failed and refused
+// ones included.
 func (f *Fake) SignCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.signs
 }
 
-// FailSign makes the next n sign requests answer status, with a
-// Retry-After header when retryAfter is not empty. A failed request still
-// counts in SignCount.
+// FailSign makes the next n sign requests that carry the right api-version
+// and token answer status, with a Retry-After header when retryAfter is not
+// empty. A failed request still counts in SignCount.
 func (f *Fake) FailSign(n, status int, retryAfter string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -95,20 +99,49 @@ func (f *Fake) token(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Metadata: true required", http.StatusBadRequest)
 		return
 	}
+	if r.URL.Query().Get("resource") != "https://vault.azure.net" {
+		http.Error(w, `{"error":"invalid_resource","error_description":"kvfake issues tokens for https://vault.azure.net only"}`, http.StatusBadRequest)
+		return
+	}
 	json.NewEncoder(w).Encode(map[string]string{
 		"access_token": Token,
 		"expires_on":   strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10),
 	})
 }
 
-func (f *Fake) authed(h http.HandlerFunc) http.HandlerFunc {
+// apiVersion answers 400, as Key Vault does, unless api-version is 7.4.
+func apiVersion(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+Token {
-			http.Error(w, `{"error":{"code":"Unauthorized"}}`, http.StatusUnauthorized)
+		if !goodAPIVersion(w, r) {
 			return
 		}
 		h(w, r)
 	}
+}
+
+func goodAPIVersion(w http.ResponseWriter, r *http.Request) bool {
+	if r.URL.Query().Get("api-version") != "7.4" {
+		http.Error(w, `{"error":{"code":"BadParameter","message":"api-version 7.4 required"}}`, http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+func (f *Fake) authed(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !goodToken(w, r) {
+			return
+		}
+		h(w, r)
+	}
+}
+
+func goodToken(w http.ResponseWriter, r *http.Request) bool {
+	if r.Header.Get("Authorization") != "Bearer "+Token {
+		http.Error(w, `{"error":{"code":"Unauthorized"}}`, http.StatusUnauthorized)
+		return false
+	}
+	return true
 }
 
 // bundle writes the key as Key Vault's KeyBundle with the kid for name.
@@ -160,15 +193,16 @@ func (f *Fake) create(w http.ResponseWriter, r *http.Request) {
 func (f *Fake) sign(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.signs++
+	f.mu.Unlock()
+	if !goodAPIVersion(w, r) || !goodToken(w, r) {
+		return
+	}
+	f.mu.Lock()
 	fail, status, retryAfter, wrong := f.failN > 0, f.failStatus, f.retryAfter, f.wrongKey
 	if fail {
 		f.failN--
 	}
 	f.mu.Unlock()
-	if r.Header.Get("Authorization") != "Bearer "+Token {
-		http.Error(w, `{"error":{"code":"Unauthorized"}}`, http.StatusUnauthorized)
-		return
-	}
 	if fail {
 		if retryAfter != "" {
 			w.Header().Set("Retry-After", retryAfter)
