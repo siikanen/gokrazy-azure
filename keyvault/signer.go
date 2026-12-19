@@ -17,7 +17,7 @@ import (
 // signer is a crypto.Signer whose private key stays in Key Vault.
 type signer struct {
 	c    *Client
-	path string // {name}/{version}/sign
+	path string // keys/{name}/{version}/sign
 	pub  *ecdsa.PublicKey
 	alg  string
 	hash crypto.Hash

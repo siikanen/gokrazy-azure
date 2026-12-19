@@ -1,9 +1,11 @@
 // Package keyvault signs with an EC key held in Azure Key Vault, as a
-// crypto.Signer over Key Vault's REST API, and creates such keys.
+// crypto.Signer over Key Vault's REST API, creates and finds such keys, and
+// reads and writes secrets.
 package keyvault
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto"
 	"crypto/ecdsa"
@@ -16,7 +18,9 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -67,11 +71,47 @@ const defaultSignTimeout = 60 * time.Second
 
 var defaultHTTP = &http.Client{Timeout: 30 * time.Second}
 
-// call sends body (if not nil) as JSON to {BaseURL}/keys/{p}, retrying as
-// described on Signer, and decodes the answer into out. attempt, when not
-// zero, bounds each request. When ctx has a deadline, a wait that would end
-// after it fails at once instead.
+// ErrNotFound is what a 404 answer's *ResponseError is.
+var ErrNotFound = errors.New("keyvault: not found")
+
+// ErrForbidden is what a 403 answer's *ResponseError is, and a 401 answer's
+// after a new token was refused too.
+var ErrForbidden = errors.New("keyvault: not allowed")
+
+// ResponseError is an answer that was not 200 and was not retried away.
+type ResponseError struct {
+	What    string // "GET https://v.vault.azure.net/keys/root-ca"
+	Status  int
+	Message string // at most 200 bytes of the body
+}
+
+func (e *ResponseError) Error() string {
+	return fmt.Sprintf("keyvault: %s: %d %s: %s", e.What, e.Status, http.StatusText(e.Status), e.Message)
+}
+
+// Is reports ErrNotFound for a 404 and ErrForbidden for a 401 or 403.
+func (e *ResponseError) Is(target error) bool {
+	switch target {
+	case ErrNotFound:
+		return e.Status == http.StatusNotFound
+	case ErrForbidden:
+		return e.Status == http.StatusUnauthorized || e.Status == http.StatusForbidden
+	}
+	return false
+}
+
+// call sends body (if not nil) as JSON to {BaseURL}/{p}, where p starts
+// "keys/" or "secrets/", retrying as described on Signer, and decodes the
+// answer into out. attempt, when not zero, bounds each request. When ctx has
+// a deadline, a wait that would end after it fails at once instead. An
+// answer that is not 200 in the end is a *ResponseError.
 func (c *Client) call(ctx context.Context, method, p string, body, out any, attempt time.Duration) error {
+	u := c.BaseURL + "/" + p
+	return c.callURL(ctx, method, u+"?api-version="+APIVersion, method+" "+u, body, out, attempt)
+}
+
+// callURL is call for the full URL u, named what in errors.
+func (c *Client) callURL(ctx context.Context, method, u, what string, body, out any, attempt time.Duration) error {
 	if c.Tokens == nil {
 		return errors.New("keyvault: Client.Tokens is nil")
 	}
@@ -82,8 +122,6 @@ func (c *Client) call(ctx context.Context, method, p string, body, out any, atte
 			return err
 		}
 	}
-	u := c.BaseURL + "/keys/" + p + "?api-version=" + APIVersion
-	what := method + " " + c.BaseURL + "/keys/" + p
 	reauthed := false
 	wait := time.Second
 	for try := 0; ; try++ {
@@ -120,7 +158,7 @@ func (c *Client) call(ctx context.Context, method, p string, body, out any, atte
 			wait *= 2
 			continue
 		}
-		return fmt.Errorf("keyvault: %s: %d %s: %s", what, status, http.StatusText(status), msg)
+		return &ResponseError{What: what, Status: status, Message: string(msg)}
 	}
 }
 
@@ -246,7 +284,7 @@ func (c *Client) Signer(ctx context.Context, key KeyRef) (crypto.Signer, error) 
 		return nil, errors.New("keyvault: a key name and version are required")
 	}
 	var b struct{ Key jwk }
-	p := url.PathEscape(key.Name) + "/" + url.PathEscape(key.Version)
+	p := "keys/" + url.PathEscape(key.Name) + "/" + url.PathEscape(key.Version)
 	if err := c.call(ctx, "GET", p, nil, &b, 0); err != nil {
 		return nil, err
 	}
@@ -270,19 +308,120 @@ func (c *Client) CreateECKey(ctx context.Context, name, curve string) (KeyRef, c
 		"attributes": map[string]bool{"exportable": false},
 	}
 	var b struct{ Key jwk }
-	if err := c.call(ctx, "POST", url.PathEscape(name)+"/create", req, &b, 0); err != nil {
+	if err := c.call(ctx, "POST", "keys/"+url.PathEscape(name)+"/create", req, &b, 0); err != nil {
 		return KeyRef{}, nil, err
 	}
 	if b.Key.Crv != curve {
 		return KeyRef{}, nil, fmt.Errorf("keyvault: created a key on %q, asked for %q", b.Key.Crv, curve)
 	}
-	pub, err := b.Key.publicKey()
+	return b.Key.refAndPublicKey(name)
+}
+
+// refAndPublicKey returns the version k's kid names, and k's public half.
+func (k jwk) refAndPublicKey(name string) (KeyRef, crypto.PublicKey, error) {
+	pub, err := k.publicKey()
 	if err != nil {
 		return KeyRef{}, nil, err
 	}
-	version := path.Base(b.Key.Kid)
-	if b.Key.Kid == "" || version == "" || version == name {
-		return KeyRef{}, nil, fmt.Errorf("keyvault: no version in kid %q", b.Key.Kid)
+	ref, err := kidRef(name, k.Kid)
+	if err != nil {
+		return KeyRef{}, nil, err
 	}
-	return KeyRef{Name: name, Version: version}, pub, nil
+	return ref, pub, nil
+}
+
+// kidRef reads the version off the end of kid, ".../keys/{name}/{version}".
+func kidRef(name, kid string) (KeyRef, error) {
+	version := path.Base(kid)
+	if kid == "" || version == "" || version == name {
+		return KeyRef{}, fmt.Errorf("keyvault: no version in kid %q", kid)
+	}
+	return KeyRef{Name: name, Version: version}, nil
+}
+
+// LatestKey returns the newest version of the key called name, and its
+// public half. A key that does not exist is ErrNotFound.
+func (c *Client) LatestKey(ctx context.Context, name string) (KeyRef, crypto.PublicKey, error) {
+	var b struct{ Key jwk }
+	if err := c.call(ctx, "GET", "keys/"+url.PathEscape(name), nil, &b, 0); err != nil {
+		return KeyRef{}, nil, err
+	}
+	return b.Key.refAndPublicKey(name)
+}
+
+// maxVersionPages bounds how many pages KeyVersions reads.
+const maxVersionPages = 20
+
+// KeyVersions returns the enabled versions of the key called name, newest
+// first.
+func (c *Client) KeyVersions(ctx context.Context, name string) ([]KeyRef, error) {
+	type item struct {
+		Kid        string `json:"kid"`
+		Attributes struct {
+			Enabled bool  `json:"enabled"`
+			Created int64 `json:"created"`
+		} `json:"attributes"`
+	}
+	var items []item
+	next := ""
+	for page := 0; ; page++ {
+		if page == maxVersionPages {
+			return nil, fmt.Errorf("keyvault: key %s has more than %d pages of versions", name, maxVersionPages)
+		}
+		var b struct {
+			Value    []item  `json:"value"`
+			NextLink *string `json:"nextLink"`
+		}
+		var err error
+		if next == "" {
+			err = c.call(ctx, "GET", "keys/"+url.PathEscape(name)+"/versions", nil, &b, 0)
+		} else {
+			u, _, _ := strings.Cut(next, "?")
+			err = c.callURL(ctx, "GET", next, "GET "+u, nil, &b, 0)
+		}
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, b.Value...)
+		if b.NextLink == nil || *b.NextLink == "" {
+			break
+		}
+		// The bearer token goes along with the next request: only to this vault.
+		if !strings.HasPrefix(*b.NextLink, c.BaseURL+"/") {
+			return nil, fmt.Errorf("keyvault: nextLink %q is outside %s", *b.NextLink, c.BaseURL)
+		}
+		next = *b.NextLink
+	}
+	slices.SortStableFunc(items, func(a, b item) int { return cmp.Compare(b.Attributes.Created, a.Attributes.Created) })
+	var refs []KeyRef
+	for _, it := range items {
+		if !it.Attributes.Enabled {
+			continue
+		}
+		ref, err := kidRef(name, it.Kid)
+		if err != nil {
+			return nil, err
+		}
+		refs = append(refs, ref)
+	}
+	return refs, nil
+}
+
+// GetSecret returns the newest value of the secret called name. A secret
+// that does not exist is ErrNotFound.
+func (c *Client) GetSecret(ctx context.Context, name string) (string, error) {
+	var b struct {
+		Value string `json:"value"`
+	}
+	if err := c.call(ctx, "GET", "secrets/"+url.PathEscape(name), nil, &b, 0); err != nil {
+		return "", err
+	}
+	return b.Value, nil
+}
+
+// SetSecret stores value as a new version of the secret called name.
+func (c *Client) SetSecret(ctx context.Context, name, value, contentType string) error {
+	req := map[string]string{"value": value, "contentType": contentType}
+	var b struct{}
+	return c.call(ctx, "PUT", "secrets/"+url.PathEscape(name), req, &b, 0)
 }

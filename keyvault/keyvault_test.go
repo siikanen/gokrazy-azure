@@ -13,6 +13,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"math/big"
 	"net/http"
@@ -456,5 +457,180 @@ func TestCreateECKeyChecksTheCurve(t *testing.T) {
 	_, _, err = client(srv, new(sleeps)).CreateECKey(context.Background(), kvfake.KeyName, "P-384")
 	if err == nil || !strings.Contains(err.Error(), "P-256") {
 		t.Errorf("err = %v", err)
+	}
+}
+
+func TestGetSecret(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/secrets/root-ca" || r.URL.Query().Get("api-version") != "7.4" {
+			t.Errorf("request %s %s", r.Method, r.URL)
+			http.NotFound(w, r)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]string{"value": "PEM"})
+	}))
+	defer srv.Close()
+	got, err := client(srv, new(sleeps)).GetSecret(context.Background(), "root-ca")
+	if err != nil || got != "PEM" {
+		t.Errorf("GetSecret = %q, %v", got, err)
+	}
+}
+
+func TestGetSecretNotFound(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":{"code":"SecretNotFound"}}`, http.StatusNotFound)
+	}))
+	defer srv.Close()
+	_, err := client(srv, new(sleeps)).GetSecret(context.Background(), "root-ca")
+	if !errors.Is(err, keyvault.ErrNotFound) {
+		t.Errorf("err = %v, want ErrNotFound", err)
+	}
+	var re *keyvault.ResponseError
+	if !errors.As(err, &re) || re.Status != http.StatusNotFound {
+		t.Errorf("err = %#v, want a *ResponseError with Status 404", err)
+	}
+	if errors.Is(err, keyvault.ErrForbidden) {
+		t.Error("a 404 is ErrForbidden")
+	}
+}
+
+func TestSetSecret(t *testing.T) {
+	var method string
+	var body []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/secrets/root-ca" || r.URL.Query().Get("api-version") != "7.4" {
+			t.Errorf("request %s %s", r.Method, r.URL)
+		}
+		method = r.Method
+		body, _ = io.ReadAll(r.Body)
+		json.NewEncoder(w).Encode(map[string]string{"value": "v", "id": "https://v.vault.azure.net/secrets/root-ca/1"})
+	}))
+	defer srv.Close()
+	if err := client(srv, new(sleeps)).SetSecret(context.Background(), "root-ca", "v", "application/x-pem-file"); err != nil {
+		t.Fatal(err)
+	}
+	var got, want any
+	json.Unmarshal(body, &got)
+	json.Unmarshal([]byte(`{"value":"v","contentType":"application/x-pem-file"}`), &want)
+	if method != "PUT" || !reflect.DeepEqual(got, want) {
+		t.Errorf("request %s %s", method, body)
+	}
+}
+
+func TestForbidden(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":{"code":"Forbidden"}}`, http.StatusForbidden)
+	}))
+	defer srv.Close()
+	_, err := client(srv, new(sleeps)).GetSecret(context.Background(), "root-ca")
+	if !errors.Is(err, keyvault.ErrForbidden) || errors.Is(err, keyvault.ErrNotFound) {
+		t.Errorf("403: err = %v, want ErrForbidden", err)
+	}
+
+	requests := 0
+	srv401 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	}))
+	defer srv401.Close()
+	tokens := &flipToken{}
+	c := client(srv401, new(sleeps))
+	c.Tokens = tokens
+	_, err = c.GetSecret(context.Background(), "root-ca")
+	if !errors.Is(err, keyvault.ErrForbidden) {
+		t.Errorf("401: err = %v, want ErrForbidden", err)
+	}
+	if tokens.invalidations != 1 || requests != 2 {
+		t.Errorf("Invalidate called %d times, %d requests", tokens.invalidations, requests)
+	}
+}
+
+// bundle is a KeyBundle for key, whose kid ends in version.
+func bundle(t *testing.T, key *ecdsa.PublicKey, version string) map[string]any {
+	x, y := coords(t, key)
+	b64 := base64.RawURLEncoding.EncodeToString
+	return map[string]any{"key": map[string]any{
+		"kid": "https://v.vault.azure.net/keys/root-ca/" + version,
+		"kty": "EC-HSM", "crv": "P-384", "x": b64(x), "y": b64(y),
+	}}
+}
+
+func TestLatestKey(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/keys/root-ca" || r.URL.Query().Get("api-version") != "7.4" {
+			t.Errorf("request %s %s", r.Method, r.URL)
+		}
+		json.NewEncoder(w).Encode(bundle(t, &testKey.PublicKey, "v2"))
+	}))
+	defer srv.Close()
+	got, pub, err := client(srv, new(sleeps)).LatestKey(context.Background(), "root-ca")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != (keyvault.KeyRef{Name: "root-ca", Version: "v2"}) {
+		t.Errorf("KeyRef = %+v", got)
+	}
+	if p, ok := pub.(*ecdsa.PublicKey); !ok || !p.Equal(&testKey.PublicKey) {
+		t.Errorf("public key = %v", pub)
+	}
+}
+
+func TestLatestKeyNotFound(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":{"code":"KeyNotFound"}}`, http.StatusNotFound)
+	}))
+	defer srv.Close()
+	_, _, err := client(srv, new(sleeps)).LatestKey(context.Background(), "root-ca")
+	if !errors.Is(err, keyvault.ErrNotFound) {
+		t.Errorf("err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestKeyVersions(t *testing.T) {
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		kid := func(v string) string { return "https://v.vault.azure.net/keys/root-ca/" + v }
+		switch {
+		case r.URL.Path == "/keys/root-ca/versions" && r.URL.Query().Get("api-version") == "7.4" && r.URL.Query().Get("page") == "":
+			json.NewEncoder(w).Encode(map[string]any{
+				"value": []any{
+					map[string]any{"kid": kid("v1"), "attributes": map[string]any{"enabled": true, "created": 10}},
+					map[string]any{"kid": kid("v2"), "attributes": map[string]any{"enabled": false, "created": 20}},
+				},
+				"nextLink": srv.URL + "/keys/root-ca/versions?api-version=7.4&page=2",
+			})
+		case r.URL.Path == "/keys/root-ca/versions" && r.URL.Query().Get("page") == "2":
+			json.NewEncoder(w).Encode(map[string]any{
+				"value": []any{
+					map[string]any{"kid": kid("v3"), "attributes": map[string]any{"enabled": true, "created": 30}},
+				},
+				"nextLink": nil,
+			})
+		default:
+			t.Errorf("request %s %s", r.Method, r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	got, err := client(srv, new(sleeps)).KeyVersions(context.Background(), "root-ca")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []keyvault.KeyRef{{Name: "root-ca", Version: "v3"}, {Name: "root-ca", Version: "v1"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("KeyVersions = %+v, want %+v", got, want)
+	}
+}
+
+func TestErrorTextUnchanged(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		io.WriteString(w, "bad thing")
+	}))
+	defer srv.Close()
+	_, err := client(srv, new(sleeps)).Signer(context.Background(), ref)
+	want := "keyvault: GET " + srv.URL + "/keys/root-ca/fake0001: 400 Bad Request: bad thing"
+	if err == nil || err.Error() != want {
+		t.Errorf("err = %v, want %s", err, want)
 	}
 }
