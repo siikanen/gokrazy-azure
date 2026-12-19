@@ -634,3 +634,34 @@ func TestErrorTextUnchanged(t *testing.T) {
 		t.Errorf("err = %v, want %s", err, want)
 	}
 }
+
+func TestKeyVersionsRefusesANextLinkElsewhere(t *testing.T) {
+	elsewhere := 0
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		elsewhere++
+		json.NewEncoder(w).Encode(map[string]any{"value": []any{}})
+	}))
+	defer other.Close()
+	_, port, _ := strings.Cut(strings.TrimPrefix(other.URL, "http://"), ":")
+	for _, link := range []string{
+		"http://localhost:" + port + "/keys/root-ca/versions?page=2", // another host
+		other.URL + "/keys/root-ca/versions?page=2",                  // the same host, another port
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			json.NewEncoder(w).Encode(map[string]any{
+				"value": []any{map[string]any{
+					"kid": "https://v.vault.azure.net/keys/root-ca/v1", "attributes": map[string]any{"enabled": true, "created": 10},
+				}},
+				"nextLink": link,
+			})
+		}))
+		_, err := client(srv, new(sleeps)).KeyVersions(context.Background(), "root-ca")
+		srv.Close()
+		if err == nil || !strings.Contains(err.Error(), "nextLink") {
+			t.Errorf("nextLink %s: err = %v", link, err)
+		}
+	}
+	if elsewhere != 0 {
+		t.Errorf("%d requests went to another origin", elsewhere)
+	}
+}

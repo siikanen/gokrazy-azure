@@ -387,7 +387,7 @@ func (c *Client) KeyVersions(ctx context.Context, name string) ([]KeyRef, error)
 			break
 		}
 		// The bearer token goes along with the next request: only to this vault.
-		if !strings.HasPrefix(*b.NextLink, c.BaseURL+"/") {
+		if !sameOrigin(c.BaseURL, *b.NextLink) {
 			return nil, fmt.Errorf("keyvault: nextLink %q is outside %s", *b.NextLink, c.BaseURL)
 		}
 		next = *b.NextLink
@@ -405,6 +405,30 @@ func (c *Client) KeyVersions(ctx context.Context, name string) ([]KeyRef, error)
 		refs = append(refs, ref)
 	}
 	return refs, nil
+}
+
+// sameOrigin reports whether link has base's scheme, host name and port,
+// a missing port being the scheme's default (443 for https, 80 for http).
+func sameOrigin(base, link string) bool {
+	b, errB := url.Parse(base)
+	l, errL := url.Parse(link)
+	if errB != nil || errL != nil || b.Host == "" || l.Host == "" || l.User != nil {
+		return false
+	}
+	port := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+			return "443"
+		case "http":
+			return "80"
+		}
+		return ""
+	}
+	return strings.EqualFold(b.Scheme, l.Scheme) && strings.EqualFold(b.Hostname(), l.Hostname()) &&
+		port(b) != "" && port(b) == port(l)
 }
 
 // GetSecret returns the newest value of the secret called name. A secret
