@@ -185,12 +185,12 @@ knowledge.
 | `hvclock` | Reads the Azure host's clock from the `hyperv` PTP device and keeps the system clock on it |
 | `imds` | Gets managed identity tokens from IMDS, for Azure Monitor or Key Vault |
 | `keyvault` | A `crypto.Signer` over an EC key that stays in Azure Key Vault, and creating such keys |
-| `keyvault/kvfake` | Stands in for IMDS and Key Vault in tests, with one key |
+| `keyvault/kvfake` | Stands in for IMDS and Key Vault in tests: a small vault of keys, key versions and secrets, and the VM's user data |
 | `kmsg` | Writes lines to the kernel log, so they reach the serial console (Azure's boot diagnostics) |
 | `logship` | Syslog parsing, the buffer and the Logs Ingestion API client |
 | `privdrop` | Starts a child process as an unprivileged uid, keeping only the capabilities asked for |
 | `tools/fakemonitor` | Stands in for IMDS and the Logs Ingestion API in a QEMU boot check |
-| `tools/fakevault` | Serves `keyvault/kvfake` for a QEMU boot check |
+| `tools/fakevault` | Serves `keyvault/kvfake` for a QEMU boot check, keeping its keys and secrets in a state file |
 
 ### The data disk (`datadisk`)
 
@@ -326,12 +326,16 @@ one more try; 429 and 5xx are retried 4 times (1, 2, 4, 8 s, or what
 go past it, `Sign` fails at once instead of waiting. Any `Sign` error is safe
 to retry later.
 
-In QEMU, run `tools/fakevault -key FILE` on the host (port 18444; the
-P-384 key in `FILE` is created when missing) and point both the IMDS URL and
-the vault URL at `http://10.0.2.2:18444`. It serves the key as
-`root-ca`, version `fake0001`, to the token `fake-token`, and like the real
-services it refuses a token request for another resource and a Key Vault
-request with an `api-version` other than 7.4.
+In QEMU, run `tools/fakevault -state FILE [-user-data UDFILE]` on the host
+(port 18444) and point both the IMDS URL and the vault URL at
+`http://10.0.2.2:18444`. It starts with an empty vault when `FILE` is
+missing, and rewrites `FILE` (mode 0600) whenever a key is created or a
+secret written, so a second run finds what the first one made. Versions of a
+key are `fake0001`, `fake0002`, … in creation order; a key or secret it does
+not hold answers 404. It answers the token `fake-token`, serves the bytes of
+`UDFILE` as the VM's user data, and like the real services it refuses a
+token request for another resource and a Key Vault request with an
+`api-version` other than 7.4.
 
 ## Building on this repository
 
@@ -359,7 +363,7 @@ repository), not committed, so build against a checkout.
 | `gokrazy/hvdemo/config.json` | The gok instance |
 | `cmd/`, `datadisk/`, `hvclock/`, `imds/`, `keyvault/`, `kmsg/`, `logship/`, `privdrop/` | See [Packages](#packages) |
 | `tools/fakemonitor` | Stands in for IMDS and Azure Monitor in a QEMU boot check |
-| `tools/fakevault` | Stands in for IMDS and Azure Key Vault in a QEMU boot check |
+| `tools/fakevault` | Stands in for IMDS (tokens and user data) and Azure Key Vault in a QEMU boot check |
 | `scripts/` | The build and check scripts |
 | `versions.env` | Upstream pins |
 

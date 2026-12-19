@@ -1,6 +1,6 @@
 // Package kvfake stands in for IMDS and Azure Key Vault in tests and QEMU
-// boot checks: it holds one EC key and answers Key Vault's get, sign and
-// create routes for it.
+// boot checks: a small vault of EC keys, with versions, and secrets, and the
+// VM's user data.
 package kvfake
 
 import (
@@ -8,8 +8,11 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
+	"fmt"
 	"net/http"
 	"strconv"
 	"sync"
@@ -22,20 +25,33 @@ const (
 	Token   = "fake-token"
 )
 
-// Fake serves IMDS's token route and Key Vault's get, sign and create
-// routes for one key. Get and sign answer for any key name at Version;
-// create answers with the one key, at Version, for any name.
+// Op is a kind of Key Vault request that Deny can refuse.
+type Op int
+
+const (
+	OpGetKey    Op = iota // GET a key, its newest version or its versions
+	OpCreateKey           // POST /keys/{name}/create
+	OpGetSecret           // GET /secrets/{name}
+	OpSetSecret           // PUT /secrets/{name}
+)
+
+// Fake serves IMDS's token and compute metadata routes and Key Vault's key
+// and secret routes for the keys and secrets it holds. Versions of a key are
+// fake0001, fake0002, … in the order they were added; a key's created time
+// is that number. A name or version it does not hold answers 404.
 // As the real services do, it answers 400 to a token request whose resource
-// is not https://vault.azure.net and to a Key Vault request whose
-// api-version is not 7.4, and 401 to a Key Vault request without the token.
+// is not https://vault.azure.net, to a metadata request without
+// api-version 2021-01-01, and to a Key Vault request whose api-version is
+// not 7.4, and 401 to a Key Vault request without the token.
 type Fake struct {
-	key   *ecdsa.PrivateKey
-	other *ecdsa.PrivateKey // signs when WrongKey is on
-	crv   string
-	hash  crypto.Hash
-	mux   *http.ServeMux
+	mux *http.ServeMux
 
 	mu         sync.Mutex
+	keys       map[string][]*ecdsa.PrivateKey // versions, oldest first
+	secrets    map[string]string
+	userData   []byte
+	deny       map[Op]int
+	onChange   func()
 	signs      int
 	failN      int
 	failStatus int
@@ -43,29 +59,184 @@ type Fake struct {
 	wrongKey   bool
 }
 
-// New returns a Fake holding key, which must be on P-256, P-384 or P-521.
+// curves maps Key Vault's curve names to the curve and its signing hash.
+var curves = map[string]struct {
+	curve elliptic.Curve
+	hash  crypto.Hash
+}{
+	"P-256": {elliptic.P256(), crypto.SHA256},
+	"P-384": {elliptic.P384(), crypto.SHA384},
+	"P-521": {elliptic.P521(), crypto.SHA512},
+}
+
+// curveName is Key Vault's name for c, or "" when the fake does not hold
+// keys on c.
+func curveName(c elliptic.Curve) string {
+	for name, cv := range curves {
+		if cv.curve == c {
+			return name
+		}
+	}
+	return ""
+}
+
+// Empty returns a Fake with no keys and no secrets.
+func Empty() *Fake {
+	f := &Fake{
+		mux:     http.NewServeMux(),
+		keys:    map[string][]*ecdsa.PrivateKey{},
+		secrets: map[string]string{},
+		deny:    map[Op]int{},
+	}
+	f.mux.HandleFunc("GET /metadata/identity/oauth2/token", f.token)
+	f.mux.HandleFunc("GET /metadata/instance/compute", f.compute)
+	f.mux.HandleFunc("GET /keys/{name}", f.vault(OpGetKey, f.latest))
+	f.mux.HandleFunc("GET /keys/{name}/versions", f.vault(OpGetKey, f.versions))
+	f.mux.HandleFunc("GET /keys/{name}/{version}", f.vault(OpGetKey, f.get))
+	f.mux.HandleFunc("POST /keys/{name}/create", f.vault(OpCreateKey, f.create))
+	f.mux.HandleFunc("POST /keys/{name}/{version}/sign", f.sign)
+	f.mux.HandleFunc("GET /secrets/{name}", f.vault(OpGetSecret, f.getSecret))
+	f.mux.HandleFunc("PUT /secrets/{name}", f.vault(OpSetSecret, f.setSecret))
+	return f
+}
+
+// New returns a Fake holding key, which must be on P-256, P-384 or P-521,
+// as KeyName at Version.
 func New(key *ecdsa.PrivateKey) *Fake {
-	f := &Fake{key: key, mux: http.NewServeMux()}
-	switch key.Curve {
-	case elliptic.P256():
-		f.crv, f.hash = "P-256", crypto.SHA256
-	case elliptic.P384():
-		f.crv, f.hash = "P-384", crypto.SHA384
-	case elliptic.P521():
-		f.crv, f.hash = "P-521", crypto.SHA512
-	default:
+	f := Empty()
+	f.AddKey(KeyName, key)
+	return f
+}
+
+// AddKey stores key, which must be on P-256, P-384 or P-521, as the newest
+// version of the key called name, and returns that version.
+func (f *Fake) AddKey(name string, key *ecdsa.PrivateKey) (version string) {
+	return versionName(f.addKey(name, key))
+}
+
+// addKey is AddKey, returning the version's number.
+func (f *Fake) addKey(name string, key *ecdsa.PrivateKey) int {
+	if curveName(key.Curve) == "" {
 		panic("kvfake: key not on P-256, P-384 or P-521")
 	}
-	other, err := ecdsa.GenerateKey(key.Curve, rand.Reader)
-	if err != nil {
-		panic(err)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.keys[name] = append(f.keys[name], key)
+	return len(f.keys[name])
+}
+
+func versionName(n int) string { return fmt.Sprintf("fake%04d", n) }
+
+// KeyCount is the number of versions of the key called name.
+func (f *Fake) KeyCount(name string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.keys[name])
+}
+
+// Secret returns the value of the secret called name.
+func (f *Fake) Secret(name string) (value string, ok bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	value, ok = f.secrets[name]
+	return value, ok
+}
+
+// PutSecret stores value as the secret called name.
+func (f *Fake) PutSecret(name, value string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.secrets[name] = value
+}
+
+// SetUserData sets the VM's user data; nil means the VM has none.
+func (f *Fake) SetUserData(data []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.userData = data
+}
+
+// Deny makes requests of op that carry the right api-version and token
+// answer status. A status of 0 lets them through again.
+func (f *Fake) Deny(op Op, status int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if status == 0 {
+		delete(f.deny, op)
+	} else {
+		f.deny[op] = status
 	}
-	f.other = other
-	f.mux.HandleFunc("GET /metadata/identity/oauth2/token", f.token)
-	f.mux.HandleFunc("GET /keys/{name}/{version}", apiVersion(f.authed(f.get)))
-	f.mux.HandleFunc("POST /keys/{name}/{version}/sign", f.sign)
-	f.mux.HandleFunc("POST /keys/{name}/create", apiVersion(f.authed(f.create)))
-	return f
+}
+
+// OnChange sets fn to be called after each key creation and each secret
+// write over HTTP, once the change is stored.
+func (f *Fake) OnChange(fn func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.onChange = fn
+}
+
+func (f *Fake) changed() {
+	f.mu.Lock()
+	fn := f.onChange
+	f.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+// snapshot is the JSON form of Snapshot: each key's versions, oldest first,
+// as PKCS #8 PEM, and the secrets.
+type snapshot struct {
+	Keys    map[string][]string `json:"keys"`
+	Secrets map[string]string   `json:"secrets"`
+}
+
+// Snapshot returns the keys and secrets as JSON, for Restore.
+func (f *Fake) Snapshot() ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := snapshot{Keys: map[string][]string{}, Secrets: f.secrets}
+	for name, versions := range f.keys {
+		for _, k := range versions {
+			der, err := x509.MarshalPKCS8PrivateKey(k)
+			if err != nil {
+				return nil, err
+			}
+			s.Keys[name] = append(s.Keys[name], string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})))
+		}
+	}
+	return json.MarshalIndent(s, "", "  ")
+}
+
+// Restore returns a Fake holding the keys and secrets of a Snapshot.
+func Restore(data []byte) (*Fake, error) {
+	var s snapshot
+	if err := json.Unmarshal(data, &s); err != nil {
+		return nil, fmt.Errorf("kvfake: %w", err)
+	}
+	f := Empty()
+	for name, versions := range s.Keys {
+		for i, p := range versions {
+			block, _ := pem.Decode([]byte(p))
+			if block == nil || block.Type != "PRIVATE KEY" {
+				return nil, fmt.Errorf("kvfake: key %s version %d: no PKCS #8 PEM block", name, i+1)
+			}
+			k, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+			if err != nil {
+				return nil, fmt.Errorf("kvfake: key %s version %d: %w", name, i+1, err)
+			}
+			ek, ok := k.(*ecdsa.PrivateKey)
+			if !ok || curveName(ek.Curve) == "" {
+				return nil, fmt.Errorf("kvfake: key %s version %d: not an EC key on P-256, P-384 or P-521", name, i+1)
+			}
+			f.keys[name] = append(f.keys[name], ek)
+		}
+	}
+	for name, v := range s.Secrets {
+		f.secrets[name] = v
+	}
+	return f, nil
 }
 
 func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) { f.mux.ServeHTTP(w, r) }
@@ -109,10 +280,34 @@ func (f *Fake) token(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// apiVersion answers 400, as Key Vault does, unless api-version is 7.4.
-func apiVersion(h http.HandlerFunc) http.HandlerFunc {
+// compute answers the instance compute metadata, with the user data.
+func (f *Fake) compute(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Metadata") != "true" {
+		http.Error(w, "Metadata: true required", http.StatusBadRequest)
+		return
+	}
+	if r.URL.Query().Get("api-version") != "2021-01-01" {
+		http.Error(w, `{"error":"Bad request. api-version 2021-01-01 required"}`, http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	ud := base64.StdEncoding.EncodeToString(f.userData)
+	f.mu.Unlock()
+	json.NewEncoder(w).Encode(map[string]string{"name": "fake", "userData": ud})
+}
+
+// vault checks a Key Vault request's api-version and token, then answers a
+// denied op its status, and hands any other request to h.
+func (f *Fake) vault(op Op, h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !goodAPIVersion(w, r) {
+		if !goodAPIVersion(w, r) || !goodToken(w, r) {
+			return
+		}
+		f.mu.Lock()
+		status := f.deny[op]
+		f.mu.Unlock()
+		if status != 0 {
+			http.Error(w, `{"error":{"code":"Forbidden"}}`, status)
 			return
 		}
 		h(w, r)
@@ -127,15 +322,6 @@ func goodAPIVersion(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
-func (f *Fake) authed(h http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if !goodToken(w, r) {
-			return
-		}
-		h(w, r)
-	}
-}
-
 func goodToken(w http.ResponseWriter, r *http.Request) bool {
 	if r.Header.Get("Authorization") != "Bearer "+Token {
 		http.Error(w, `{"error":{"code":"Unauthorized"}}`, http.StatusUnauthorized)
@@ -144,34 +330,91 @@ func goodToken(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
-// bundle writes the key as Key Vault's KeyBundle with the kid for name.
-func (f *Fake) bundle(w http.ResponseWriter, r *http.Request, name string) {
-	pt, err := f.key.PublicKey.Bytes() // 0x04 || X || Y
+func keyNotFound(w http.ResponseWriter) {
+	http.Error(w, `{"error":{"code":"KeyNotFound"}}`, http.StatusNotFound)
+}
+
+// lookup returns version of the key called name, and its version number;
+// version "" means the newest. It returns nil when there is no such key.
+func (f *Fake) lookup(name, version string) (*ecdsa.PrivateKey, int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	versions := f.keys[name]
+	if len(versions) == 0 {
+		return nil, 0
+	}
+	if version == "" {
+		return versions[len(versions)-1], len(versions)
+	}
+	for i, k := range versions {
+		if versionName(i+1) == version {
+			return k, i + 1
+		}
+	}
+	return nil, 0
+}
+
+func kid(r *http.Request, name string, n int) string {
+	return "http://" + r.Host + "/keys/" + name + "/" + versionName(n)
+}
+
+// bundle writes version n of the key called name as Key Vault's KeyBundle.
+func bundle(w http.ResponseWriter, r *http.Request, name string, n int, key *ecdsa.PrivateKey) {
+	pt, err := key.PublicKey.Bytes() // 0x04 || X || Y
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	n := (len(pt) - 1) / 2
+	size := (len(pt) - 1) / 2
 	b64 := base64.RawURLEncoding.EncodeToString
 	json.NewEncoder(w).Encode(map[string]any{
 		"key": map[string]any{
-			"kid":     "http://" + r.Host + "/keys/" + name + "/" + Version,
+			"kid":     kid(r, name, n),
 			"kty":     "EC-HSM",
-			"crv":     f.crv,
+			"crv":     curveName(key.Curve),
 			"key_ops": []string{"sign", "verify"},
-			"x":       b64(pt[1 : 1+n]),
-			"y":       b64(pt[1+n:]),
+			"x":       b64(pt[1 : 1+size]),
+			"y":       b64(pt[1+size:]),
 		},
-		"attributes": map[string]any{"enabled": true, "exportable": false},
+		"attributes": map[string]any{"enabled": true, "exportable": false, "created": n},
 	})
 }
 
-func (f *Fake) get(w http.ResponseWriter, r *http.Request) {
-	if r.PathValue("version") != Version {
-		http.Error(w, `{"error":{"code":"KeyNotFound"}}`, http.StatusNotFound)
+func (f *Fake) latest(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	key, n := f.lookup(name, "")
+	if key == nil {
+		keyNotFound(w)
 		return
 	}
-	f.bundle(w, r, r.PathValue("name"))
+	bundle(w, r, name, n, key)
+}
+
+func (f *Fake) get(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	key, n := f.lookup(name, r.PathValue("version"))
+	if key == nil {
+		keyNotFound(w)
+		return
+	}
+	bundle(w, r, name, n, key)
+}
+
+func (f *Fake) versions(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	n := f.KeyCount(name)
+	if n == 0 {
+		keyNotFound(w)
+		return
+	}
+	items := make([]map[string]any, n)
+	for i := range items {
+		items[i] = map[string]any{
+			"kid":        kid(r, name, i+1),
+			"attributes": map[string]any{"enabled": true, "created": i + 1},
+		}
+	}
+	json.NewEncoder(w).Encode(map[string]any{"value": items, "nextLink": nil})
 }
 
 func (f *Fake) create(w http.ResponseWriter, r *http.Request) {
@@ -183,11 +426,49 @@ func (f *Fake) create(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if (req.Kty != "EC" && req.Kty != "EC-HSM") || req.Crv != f.crv {
-		http.Error(w, "kvfake holds an "+f.crv+" key only", http.StatusBadRequest)
+	cv, ok := curves[req.Crv]
+	if (req.Kty != "EC" && req.Kty != "EC-HSM") || !ok {
+		http.Error(w, `{"error":{"code":"BadParameter","message":"kvfake creates EC keys on P-256, P-384 or P-521 only"}}`, http.StatusBadRequest)
 		return
 	}
-	f.bundle(w, r, r.PathValue("name"))
+	key, err := ecdsa.GenerateKey(cv.curve, rand.Reader)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	name := r.PathValue("name")
+	n := f.addKey(name, key)
+	f.changed()
+	bundle(w, r, name, n, key)
+}
+
+func secretID(r *http.Request, name string) string {
+	return "http://" + r.Host + "/secrets/" + name + "/" + versionName(1)
+}
+
+func (f *Fake) getSecret(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	v, ok := f.Secret(name)
+	if !ok {
+		http.Error(w, `{"error":{"code":"SecretNotFound"}}`, http.StatusNotFound)
+		return
+	}
+	json.NewEncoder(w).Encode(map[string]string{"id": secretID(r, name), "value": v})
+}
+
+func (f *Fake) setSecret(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Value       *string `json:"value"`
+		ContentType string  `json:"contentType"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Value == nil {
+		http.Error(w, `{"error":{"code":"BadParameter","message":"a value is required"}}`, http.StatusBadRequest)
+		return
+	}
+	name := r.PathValue("name")
+	f.PutSecret(name, *req.Value)
+	f.changed()
+	json.NewEncoder(w).Encode(map[string]string{"id": secretID(r, name), "value": *req.Value, "contentType": req.ContentType})
 }
 
 func (f *Fake) sign(w http.ResponseWriter, r *http.Request) {
@@ -210,8 +491,10 @@ func (f *Fake) sign(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":{"code":"Throttled"}}`, status)
 		return
 	}
-	if r.PathValue("version") != Version {
-		http.Error(w, `{"error":{"code":"KeyNotFound"}}`, http.StatusNotFound)
+	name := r.PathValue("name")
+	key, n := f.lookup(name, r.PathValue("version"))
+	if key == nil {
+		keyNotFound(w)
 		return
 	}
 	var req struct {
@@ -222,14 +505,17 @@ func (f *Fake) sign(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	hash := curves[curveName(key.Curve)].hash
 	digest, err := base64.RawURLEncoding.DecodeString(req.Value)
-	if err != nil || len(digest) != f.hash.Size() || req.Alg != "ES"+strconv.Itoa(f.hash.Size()*8) {
+	if err != nil || len(digest) != hash.Size() || req.Alg != "ES"+strconv.Itoa(hash.Size()*8) {
 		http.Error(w, `{"error":{"code":"BadParameter"}}`, http.StatusBadRequest)
 		return
 	}
-	key := f.key
 	if wrong {
-		key = f.other
+		if key, err = ecdsa.GenerateKey(key.Curve, rand.Reader); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 	}
 	rr, s, err := ecdsa.Sign(rand.Reader, key, digest)
 	if err != nil {
@@ -241,7 +527,7 @@ func (f *Fake) sign(w http.ResponseWriter, r *http.Request) {
 	rr.FillBytes(sig[:size])
 	s.FillBytes(sig[size:])
 	json.NewEncoder(w).Encode(map[string]string{
-		"kid":   "http://" + r.Host + "/keys/" + r.PathValue("name") + "/" + Version,
+		"kid":   kid(r, name, n),
 		"value": base64.RawURLEncoding.EncodeToString(sig),
 	})
 }

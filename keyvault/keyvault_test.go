@@ -317,11 +317,11 @@ func TestCreateECKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != ref {
-		t.Errorf("KeyRef = %+v", got)
+	if want := (keyvault.KeyRef{Name: kvfake.KeyName, Version: "fake0002"}); got != want {
+		t.Errorf("KeyRef = %+v, want %+v", got, want)
 	}
-	if p, ok := pub.(*ecdsa.PublicKey); !ok || !p.Equal(&testKey.PublicKey) {
-		t.Errorf("public key = %v", pub)
+	if p, ok := pub.(*ecdsa.PublicKey); !ok || p.Curve != elliptic.P384() || p.Equal(&testKey.PublicKey) {
+		t.Errorf("public key = %v, want a new P-384 key", pub)
 	}
 	var req struct {
 		Kty        string   `json:"kty"`

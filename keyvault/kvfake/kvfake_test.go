@@ -1,18 +1,26 @@
 package kvfake
 
 import (
+	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha512"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/siikanen/gokrazy-azure/imds"
+	"github.com/siikanen/gokrazy-azure/keyvault"
 )
 
 func newFake(t *testing.T) *httptest.Server {
@@ -167,5 +175,286 @@ func TestUnauthorizedSignKeepsTheFailSlot(t *testing.T) {
 	}
 	if n := f.SignCount(); n != 3 {
 		t.Errorf("SignCount = %d, want 3", n)
+	}
+}
+
+// vault serves f and returns a Key Vault client for it.
+func vault(t *testing.T, f *Fake) (*keyvault.Client, *httptest.Server) {
+	t.Helper()
+	srv := httptest.NewServer(f)
+	t.Cleanup(srv.Close)
+	return &keyvault.Client{BaseURL: srv.URL, Tokens: keyvault.StaticToken(Token), HTTP: srv.Client()}, srv
+}
+
+func p384(t *testing.T) *ecdsa.PrivateKey {
+	t.Helper()
+	k, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+// signs checks that s signs a digest that verifies under pub.
+func signs(t *testing.T, s crypto.Signer, pub *ecdsa.PublicKey) {
+	t.Helper()
+	d := sha512.Sum384([]byte("x"))
+	sig, err := s.Sign(rand.Reader, d[:], crypto.SHA384)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ecdsa.VerifyASN1(pub, d[:], sig) {
+		t.Error("signature does not verify")
+	}
+}
+
+func TestEmptyVaultCreateThenLoad(t *testing.T) {
+	f := Empty()
+	c, _ := vault(t, f)
+	ctx := context.Background()
+	if _, err := c.GetSecret(ctx, "r"); !errors.Is(err, keyvault.ErrNotFound) {
+		t.Errorf("GetSecret on an empty vault: %v", err)
+	}
+	if _, _, err := c.LatestKey(ctx, "r"); !errors.Is(err, keyvault.ErrNotFound) {
+		t.Errorf("LatestKey on an empty vault: %v", err)
+	}
+	ref, pub, err := c.CreateECKey(ctx, "r", "P-384")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ref != (keyvault.KeyRef{Name: "r", Version: "fake0001"}) {
+		t.Errorf("created %+v", ref)
+	}
+	latest, lpub, err := c.LatestKey(ctx, "r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if latest != ref || !lpub.(*ecdsa.PublicKey).Equal(pub) {
+		t.Errorf("LatestKey = %+v %v, want %+v %v", latest, lpub, ref, pub)
+	}
+	if err := c.SetSecret(ctx, "r", "PEM", "application/x-pem-file"); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := c.GetSecret(ctx, "r"); err != nil || v != "PEM" {
+		t.Errorf("GetSecret = %q, %v", v, err)
+	}
+	if v, ok := f.Secret("r"); !ok || v != "PEM" {
+		t.Errorf("Secret = %q, %v", v, ok)
+	}
+}
+
+func TestVersions(t *testing.T) {
+	f := Empty()
+	k1, k2 := p384(t), p384(t)
+	if v := f.AddKey("r", k1); v != "fake0001" {
+		t.Errorf("first AddKey = %q", v)
+	}
+	if v := f.AddKey("r", k2); v != "fake0002" {
+		t.Errorf("second AddKey = %q", v)
+	}
+	if n := f.KeyCount("r"); n != 2 {
+		t.Errorf("KeyCount = %d", n)
+	}
+	c, _ := vault(t, f)
+	ctx := context.Background()
+	refs, err := c.KeyVersions(ctx, "r")
+	want := []keyvault.KeyRef{{Name: "r", Version: "fake0002"}, {Name: "r", Version: "fake0001"}}
+	if err != nil || !reflect.DeepEqual(refs, want) {
+		t.Fatalf("KeyVersions = %v, %v", refs, err)
+	}
+	for i, k := range []*ecdsa.PrivateKey{k2, k1} {
+		s, err := c.Signer(ctx, refs[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !s.Public().(*ecdsa.PublicKey).Equal(&k.PublicKey) {
+			t.Errorf("%s: wrong public key", refs[i].Version)
+		}
+		signs(t, s, &k.PublicKey)
+	}
+}
+
+func TestUnknownNameIs404(t *testing.T) {
+	c, _ := vault(t, New(p384(t)))
+	ctx := context.Background()
+	if _, err := c.Signer(ctx, keyvault.KeyRef{Name: "other", Version: Version}); !errors.Is(err, keyvault.ErrNotFound) {
+		t.Errorf("Signer for another name: %v", err)
+	}
+	if _, err := c.Signer(ctx, keyvault.KeyRef{Name: KeyName, Version: "fake0002"}); !errors.Is(err, keyvault.ErrNotFound) {
+		t.Errorf("Signer for another version: %v", err)
+	}
+	if _, err := c.KeyVersions(ctx, "other"); !errors.Is(err, keyvault.ErrNotFound) {
+		t.Errorf("KeyVersions for another name: %v", err)
+	}
+}
+
+func TestDeny(t *testing.T) {
+	f := Empty()
+	c, _ := vault(t, f)
+	ctx := context.Background()
+
+	f.Deny(OpCreateKey, 403)
+	if _, _, err := c.CreateECKey(ctx, "r", "P-384"); !errors.Is(err, keyvault.ErrForbidden) {
+		t.Errorf("denied CreateECKey: %v", err)
+	}
+	if n := f.KeyCount("r"); n != 0 {
+		t.Errorf("KeyCount after a denied create = %d", n)
+	}
+	f.Deny(OpCreateKey, 0)
+	if _, _, err := c.CreateECKey(ctx, "r", "P-384"); err != nil {
+		t.Errorf("CreateECKey after Deny(0): %v", err)
+	}
+
+	f.Deny(OpSetSecret, 403)
+	if err := c.SetSecret(ctx, "r", "PEM", ""); !errors.Is(err, keyvault.ErrForbidden) {
+		t.Errorf("denied SetSecret: %v", err)
+	}
+	if _, ok := f.Secret("r"); ok {
+		t.Error("a denied SetSecret stored the secret")
+	}
+	f.Deny(OpSetSecret, 0)
+	if err := c.SetSecret(ctx, "r", "PEM", ""); err != nil {
+		t.Errorf("SetSecret after Deny(0): %v", err)
+	}
+
+	f.Deny(OpGetSecret, 403)
+	if _, err := c.GetSecret(ctx, "r"); !errors.Is(err, keyvault.ErrForbidden) {
+		t.Errorf("denied GetSecret: %v", err)
+	}
+	f.Deny(OpGetSecret, 0)
+	if v, err := c.GetSecret(ctx, "r"); err != nil || v != "PEM" {
+		t.Errorf("GetSecret after Deny(0) = %q, %v", v, err)
+	}
+
+	f.Deny(OpGetKey, 403)
+	if _, _, err := c.LatestKey(ctx, "r"); !errors.Is(err, keyvault.ErrForbidden) {
+		t.Errorf("denied LatestKey: %v", err)
+	}
+	if _, err := c.KeyVersions(ctx, "r"); !errors.Is(err, keyvault.ErrForbidden) {
+		t.Errorf("denied KeyVersions: %v", err)
+	}
+	if _, err := c.Signer(ctx, keyvault.KeyRef{Name: "r", Version: "fake0001"}); !errors.Is(err, keyvault.ErrForbidden) {
+		t.Errorf("denied Signer: %v", err)
+	}
+	f.Deny(OpGetKey, 0)
+	if _, _, err := c.LatestKey(ctx, "r"); err != nil {
+		t.Errorf("LatestKey after Deny(0): %v", err)
+	}
+}
+
+func TestSnapshotRestore(t *testing.T) {
+	f := Empty()
+	c, _ := vault(t, f)
+	ctx := context.Background()
+	_, pub, err := c.CreateECKey(ctx, "r", "P-384")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SetSecret(ctx, "r", "PEM", ""); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := f.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := Restore(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gc, _ := vault(t, g)
+	ref, gpub, err := gc.LatestKey(ctx, "r")
+	if err != nil || ref.Version != "fake0001" || !gpub.(*ecdsa.PublicKey).Equal(pub) {
+		t.Fatalf("restored LatestKey = %+v %v, %v", ref, gpub, err)
+	}
+	if v, err := gc.GetSecret(ctx, "r"); err != nil || v != "PEM" {
+		t.Errorf("restored GetSecret = %q, %v", v, err)
+	}
+	s, err := gc.Signer(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signs(t, s, pub.(*ecdsa.PublicKey))
+}
+
+func TestUserData(t *testing.T) {
+	f := Empty()
+	_, srv := vault(t, f)
+	ctx := context.Background()
+	f.SetUserData([]byte(`{"a":1}`))
+	if b, err := imds.UserData(ctx, srv.URL, nil); err != nil || string(b) != `{"a":1}` {
+		t.Errorf("UserData = %q, %v", b, err)
+	}
+	f.SetUserData(nil)
+	if b, err := imds.UserData(ctx, srv.URL, nil); err != nil || b != nil {
+		t.Errorf("UserData after SetUserData(nil) = %q, %v", b, err)
+	}
+	if resp := get(t, srv.URL+"/metadata/instance/compute?api-version=2021-01-01", nil); resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("without Metadata: %s", resp.Status)
+	}
+	if resp := get(t, srv.URL+"/metadata/instance/compute?api-version=2020-09-01", map[string]string{"Metadata": "true"}); resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("other api-version: %s", resp.Status)
+	}
+}
+
+func TestOnChange(t *testing.T) {
+	f := Empty()
+	var mu sync.Mutex
+	calls := 0
+	f.OnChange(func() { mu.Lock(); calls++; mu.Unlock() })
+	count := func() int { mu.Lock(); defer mu.Unlock(); return calls }
+	c, _ := vault(t, f)
+	ctx := context.Background()
+	ref, _, err := c.CreateECKey(ctx, "r", "P-384")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := count(); n != 1 {
+		t.Errorf("after a create: %d calls", n)
+	}
+	if err := c.SetSecret(ctx, "r", "PEM", ""); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(); n != 2 {
+		t.Errorf("after a secret write: %d calls", n)
+	}
+	c.LatestKey(ctx, "r")
+	c.KeyVersions(ctx, "r")
+	c.GetSecret(ctx, "r")
+	if s, err := c.Signer(ctx, ref); err == nil {
+		d := sha512.Sum384([]byte("x"))
+		s.Sign(rand.Reader, d[:], crypto.SHA384)
+	}
+	if n := count(); n != 2 {
+		t.Errorf("after reads: %d calls", n)
+	}
+}
+
+func TestKeyAndSecretRoutesNeedAPIVersionAndToken(t *testing.T) {
+	_, srv := vault(t, Empty())
+	for _, u := range []string{"/keys/r", "/keys/r/versions", "/secrets/r"} {
+		if resp := get(t, srv.URL+u+"?api-version=7.3", authed); resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("GET %s at 7.3: %s", u, resp.Status)
+		}
+		if resp := get(t, srv.URL+u+"?api-version=7.4", nil); resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("GET %s without token: %s", u, resp.Status)
+		}
+	}
+}
+
+func TestCreateRefusesOtherKeyTypesAndCurves(t *testing.T) {
+	f, srv := newFakeAndServer(t)
+	url := srv.URL + "/keys/r/create?api-version=7.4"
+	for _, body := range []string{`{"kty":"RSA","crv":"P-384"}`, `{"kty":"EC-HSM","crv":"P-192"}`, `{"kty":"EC-HSM","crv":"SECP256K1"}`} {
+		if resp := post(t, url, body, authed); resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s: %s", body, resp.Status)
+		}
+	}
+	for _, crv := range []string{"P-256", "P-384", "P-521"} {
+		if resp := post(t, url, `{"kty":"EC","crv":"`+crv+`"}`, authed); resp.StatusCode != http.StatusOK {
+			t.Errorf("%s: %s", crv, resp.Status)
+		}
+	}
+	if n := f.KeyCount("r"); n != 3 {
+		t.Errorf("KeyCount = %d", n)
 	}
 }

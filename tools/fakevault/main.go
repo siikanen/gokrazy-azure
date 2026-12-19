@@ -1,15 +1,9 @@
 // fakevault stands in for IMDS and Azure Key Vault in a QEMU boot check: it
-// serves kvfake with the P-384 key in -key (created when missing), under the
-// name kvfake.KeyName at version kvfake.Version, for the token
-// kvfake.Token.
+// serves a kvfake vault, for the token kvfake.Token, whose keys and secrets
+// live in the -state file, and whose VM user data is the -user-data file.
 package main
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
@@ -18,68 +12,83 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
+	"sync"
 
 	"github.com/siikanen/gokrazy-azure/keyvault/kvfake"
 )
 
 func main() {
 	listen := flag.String("listen", "127.0.0.1:18444", "address to serve on")
-	keyFile := flag.String("key", "", "PEM EC private key on P-384; created with mode 0600 when missing")
+	stateFile := flag.String("state", "", "the vault's keys and secrets; an empty vault when missing, rewritten (mode 0600) on every change")
+	userDataFile := flag.String("user-data", "", "a file whose bytes are the VM's user data; none when not given")
 	flag.Parse()
-	if *keyFile == "" {
-		log.Fatal("fakevault: -key is required")
+	if *stateFile == "" {
+		log.Fatal("fakevault: -state is required")
 	}
-	key, err := loadOrCreate(*keyFile)
+	f, err := load(*stateFile)
 	if err != nil {
 		log.Fatalf("fakevault: %v", err)
 	}
+	if *userDataFile != "" {
+		data, err := os.ReadFile(*userDataFile)
+		if err != nil {
+			log.Fatalf("fakevault: %v", err)
+		}
+		f.SetUserData(data)
+	}
+	var mu sync.Mutex
+	f.OnChange(func() {
+		// One save at a time, so the last save holds the newest state.
+		mu.Lock()
+		defer mu.Unlock()
+		if err := save(f, *stateFile); err != nil {
+			log.Printf("fakevault: saving state: %v", err)
+		}
+	})
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
 		log.Fatalf("fakevault: %v", err)
 	}
 	fmt.Printf("fakevault: listening on %s\n", ln.Addr())
-	log.Fatal(http.Serve(ln, kvfake.New(key)))
+	log.Fatal(http.Serve(ln, f))
 }
 
-func loadOrCreate(path string) (*ecdsa.PrivateKey, error) {
+// load restores the vault in path, or returns an empty one when path does
+// not exist.
+func load(path string) (*kvfake.Fake, error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
-		if err != nil {
-			return nil, err
-		}
-		der, err := x509.MarshalECPrivateKey(key)
-		if err != nil {
-			return nil, err
-		}
-		pemBytes := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der})
-		if err := os.WriteFile(path, pemBytes, 0o600); err != nil {
-			return nil, err
-		}
-		return key, nil
+		return kvfake.Empty(), nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	block, _ := pem.Decode(data)
-	if block == nil {
-		return nil, fmt.Errorf("%s: no PEM block", path)
-	}
-	var key *ecdsa.PrivateKey
-	if block.Type == "PRIVATE KEY" { // PKCS #8, as openssl genpkey writes
-		k, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", path, err)
-		}
-		var ok bool
-		if key, ok = k.(*ecdsa.PrivateKey); !ok {
-			return nil, fmt.Errorf("%s: not an EC key", path)
-		}
-	} else if key, err = x509.ParseECPrivateKey(block.Bytes); err != nil {
+	f, err := kvfake.Restore(data)
+	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	if key.Curve != elliptic.P384() {
-		return nil, fmt.Errorf("%s: key is on %s, want P-384", path, key.Curve.Params().Name)
+	return f, nil
+}
+
+// save writes f's snapshot to a temporary file beside path, with mode 0600,
+// and renames it to path.
+func save(f *kvfake.Fake, path string) error {
+	data, err := f.Snapshot()
+	if err != nil {
+		return err
 	}
-	return key, nil
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name()) // fails harmlessly once renamed
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }
