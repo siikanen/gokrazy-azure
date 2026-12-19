@@ -28,7 +28,7 @@ The steps one by one:
 |---|---|---|
 | `task kernel` | Fetches `kernel.amd64`'s build inputs at the pinned commit, adds our Hyper-V options, builds in Docker | `kernel/vmlinuz`, `kernel/lib/modules/` |
 | `task image` | Packs the gok instance `gokrazy/hvdemo` and converts it to a fixed VHD | `out/hvdemo.img`, `out/hvdemo.vhd` |
-| `task boot` | Boots the VHD in QEMU, once with the disk on SCSI and once on NVMe | `out/boot-scsi.log`, `out/boot-nvme.log` |
+| `task boot` | Boots the VHD in QEMU with the disk on SCSI, on NVMe, and on SCSI under plain KVM | `out/boot-scsi.log`, `out/boot-nvme.log`, `out/boot-kvm.log` |
 | `task ui` | Builds a local test image with gokrazy's web UI on, boots it and checks the UI answers | `out/hvdemo-ui.vhd`, `out/http-password.txt`, `out/boot-ui.log` |
 
 ### Looking at the running image
@@ -70,6 +70,9 @@ Don't build it in CI either: gok prints the URL with the password in it.
   its root file system by PARTUUID on SCSI and on NVMe, and `hvprobe` reports
   once and stays up, also with no network. In `ui` mode it also fetches the
   web UI's status page through the network card, which proves DHCP worked.
+  In `kvm` mode it boots without Hyper-V emulation (`-cpu host`, no VMBus),
+  as on Proxmox or another KVM host: the kernel must not report Hyper-V, and
+  `hvprobe` must still reach `hvprobe: ready` once.
 
 What they do **not** prove: QEMU has no Hyper-V synthetic disk (storvsc) or
 NIC (netvsc), so the local checks cannot show Azure's disk and NIC attach;
@@ -348,7 +351,8 @@ them on its own images:
 - `scripts/boot-check.sh MODE VHD` with `BOOT_CHECK_HOOK=file`: the same
   QEMU boot and base checks (Hyper-V detected, VMBus devices, hvprobe and
   azureready lines), plus the hook's own disks, NIC and lines (see the
-  script's header).
+  script's header). A hook that sets `hyperv=0` in `hook_setup` boots under
+  plain KVM, as `kvm` mode does: no Hyper-V and no VMBus check.
 
 The kernel is a build output (`task kernel` in a checkout of this
 repository), not committed, so build against a checkout.

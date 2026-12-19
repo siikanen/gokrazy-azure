@@ -29,10 +29,11 @@ tasks:
       - scripts/make-vhd.sh out/hvdemo.img out/hvdemo.vhd
 
   boot:
-    desc: Boot the VHD under UEFI in QEMU, once on SCSI and once on NVMe
+    desc: Boot the VHD under UEFI in QEMU, on SCSI, on NVMe and under plain KVM
     cmds:
       - scripts/boot-check.sh scsi out/hvdemo.vhd
       - scripts/boot-check.sh nvme out/hvdemo.vhd
+      - scripts/boot-check.sh kvm out/hvdemo.vhd
 
   ui:
     desc: Local test image with the web UI on, booted on 127.0.0.1:8080 (HOLD=1 keeps it running)
