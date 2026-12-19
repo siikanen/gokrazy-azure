@@ -1,0 +1,74 @@
+package logship
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"sync"
+	"time"
+)
+
+// TokenSource gets an Azure Monitor token for the VM's managed identity from
+// IMDS and caches it until 5 minutes before it expires.
+type TokenSource struct {
+	IMDS     string // e.g. http://169.254.169.254
+	ClientID string // optional: picks one of several user-assigned identities
+	HTTP     *http.Client
+	Now      func() time.Time
+
+	mu      sync.Mutex
+	token   string
+	expires time.Time
+}
+
+// Token returns the cached token, fetching a new one when needed. The lock is
+// held across the fetch so concurrent callers share one request.
+func (s *TokenSource) Token(ctx context.Context) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.token != "" && s.Now().Add(5*time.Minute).Before(s.expires) {
+		return s.token, nil
+	}
+	q := url.Values{"api-version": {"2018-02-01"}, "resource": {"https://monitor.azure.com"}}
+	if s.ClientID != "" {
+		q.Set("client_id", s.ClientID)
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", s.IMDS+"/metadata/identity/oauth2/token?"+q.Encode(), nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Metadata", "true")
+	resp, err := s.HTTP.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("imds token: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
+		return "", fmt.Errorf("imds token: %s: %s", resp.Status, body)
+	}
+	var t struct {
+		AccessToken string `json:"access_token"`
+		ExpiresOn   string `json:"expires_on"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&t); err != nil {
+		return "", fmt.Errorf("imds token: %w", err)
+	}
+	sec, err := strconv.ParseInt(t.ExpiresOn, 10, 64)
+	if err != nil || t.AccessToken == "" {
+		return "", fmt.Errorf("imds token: bad answer (expires_on %q, token empty %v)", t.ExpiresOn, t.AccessToken == "")
+	}
+	s.token, s.expires = t.AccessToken, time.Unix(sec, 0)
+	return s.token, nil
+}
+
+// Invalidate drops the cached token, e.g. after the ingestion API answers 401.
+func (s *TokenSource) Invalidate() {
+	s.mu.Lock()
+	s.token = ""
+	s.mu.Unlock()
+}

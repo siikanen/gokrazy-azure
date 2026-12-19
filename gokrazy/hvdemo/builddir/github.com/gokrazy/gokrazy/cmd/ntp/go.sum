@@ -1,0 +1,8 @@
+github.com/beevik/ntp v1.5.0 h1:y+uj/JjNwlY2JahivxYvtmv4ehfi3h74fAuABB9ZSM4=
+github.com/beevik/ntp v1.5.0/go.mod h1:mJEhBrwT76w9D+IfOEGvuzyuudiW9E52U2BaTrMOYow=
+github.com/gokrazy/gokrazy v0.0.0-20261208205044-451ecf75b67a h1:oRu+4eStmLb1B9o/aqfwc+fIVJFSmQFxvlq7f5oVUPo=
+github.com/gokrazy/gokrazy v0.0.0-20261208205044-451ecf75b67a/go.mod h1:0wkjH6J7OkTbmylZHGkNroLuMzPWdjRoBNePV+vYn6s=
+golang.org/x/net v0.56.0 h1:Rw8j/hFzGvJUZwNBXnAtf5sVDVt+65SK2C7IxCxZt5o=
+golang.org/x/net v0.56.0/go.mod h1:D3Ku6r+V6JROoZK144D2XfMHFcMq/0zSfLelVTCFKec=
+golang.org/x/sys v0.46.0 h1:noSf2Fq6F8DBgS+LysIkx7rIExoNHJsxOAtPp4rthXw=
+golang.org/x/sys v0.46.0/go.mod h1:4GL1E5IUh+htKOUEOaiffhrAeqysfVGipDYzABqnCmw=

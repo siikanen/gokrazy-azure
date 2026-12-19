@@ -1,0 +1,11 @@
+.superpowers/
+kernel/vmlinuz
+kernel/lib/
+kernel/_build/gokr-rebuild-kernel
+kernel/_build/Dockerfile
+out/
+# Generated with absolute paths by scripts/build-image.sh; the upstream
+# packages next to them are committed, as their go.mod/go.sum pin gokrazy.
+gokrazy/*/builddir/github.com/siikanen/
+kernel/_build/vmlinuz
+kernel/_build/lib/

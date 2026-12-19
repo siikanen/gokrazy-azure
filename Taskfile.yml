@@ -1,0 +1,49 @@
+# Short names for the scripts. The tasks hold no logic.
+version: "3"
+
+tasks:
+  default:
+    desc: List the tasks
+    silent: true
+    cmds:
+      - task --list
+
+  test:
+    desc: Fast checks that need no build (Go tests, kernel config)
+    cmds:
+      - go test ./...
+      - scripts/check-kernel.sh config
+      # gokrazy's own packages are pinned by their committed go.mod/go.sum
+      - git ls-files --error-unmatch gokrazy/hvdemo/builddir/github.com/gokrazy/gokrazy/go.sum gokrazy/hvdemo/builddir/github.com/gokrazy/gokrazy/cmd/dhcp/go.sum >/dev/null
+
+  kernel:
+    desc: Vendor gokrazy's kernel.amd64 inputs, add Hyper-V, build the kernel (Docker)
+    cmds:
+      - scripts/vendor-kernel.sh
+      - scripts/build-kernel.sh
+
+  image:
+    desc: Build out/hvdemo.img and the fixed VHD out/hvdemo.vhd
+    cmds:
+      - scripts/build-image.sh
+      - scripts/make-vhd.sh out/hvdemo.img out/hvdemo.vhd
+
+  boot:
+    desc: Boot the VHD under UEFI in QEMU, once on SCSI and once on NVMe
+    cmds:
+      - scripts/boot-check.sh scsi out/hvdemo.vhd
+      - scripts/boot-check.sh nvme out/hvdemo.vhd
+
+  ui:
+    desc: Local test image with the web UI on, booted on 127.0.0.1:8080 (HOLD=1 keeps it running)
+    cmds:
+      - scripts/build-image.sh ui
+      - scripts/make-vhd.sh out/hvdemo-ui.img out/hvdemo-ui.vhd
+      - scripts/boot-check.sh ui out/hvdemo-ui.vhd
+
+  all:
+    desc: kernel, image and boot, in that order
+    cmds:
+      - task: kernel
+      - task: image
+      - task: boot

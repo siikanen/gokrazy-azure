@@ -1,0 +1,4 @@
+github.com/gokrazy/gokrazy v0.0.0-20261208205044-451ecf75b67a h1:oRu+4eStmLb1B9o/aqfwc+fIVJFSmQFxvlq7f5oVUPo=
+github.com/gokrazy/gokrazy v0.0.0-20261208205044-451ecf75b67a/go.mod h1:0wkjH6J7OkTbmylZHGkNroLuMzPWdjRoBNePV+vYn6s=
+golang.org/x/sys v0.46.0 h1:noSf2Fq6F8DBgS+LysIkx7rIExoNHJsxOAtPp4rthXw=
+golang.org/x/sys v0.46.0/go.mod h1:4GL1E5IUh+htKOUEOaiffhrAeqysfVGipDYzABqnCmw=

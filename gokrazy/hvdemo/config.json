@@ -1,0 +1,23 @@
+{
+  "Hostname": "hvdemo",
+  "Update": {
+    "NoPassword": true
+  },
+  "SerialConsole": "ttyS0,115200",
+  "Environment": [
+    "GOOS=linux",
+    "GOARCH=amd64"
+  ],
+  "GokrazyPackages": [
+    "github.com/gokrazy/gokrazy/cmd/dhcp",
+    "github.com/gokrazy/gokrazy/cmd/ntp",
+    "github.com/gokrazy/gokrazy/cmd/randomd"
+  ],
+  "Packages": [
+    "github.com/siikanen/gokrazy-azure/cmd/hvprobe",
+    "github.com/siikanen/gokrazy-azure/cmd/azureready"
+  ],
+  "KernelPackage": "github.com/siikanen/gokrazy-azure/kernel",
+  "FirmwarePackage": "github.com/siikanen/gokrazy-azure/kernel",
+  "EEPROMPackage": ""
+}
