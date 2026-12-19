@@ -17,6 +17,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/siikanen/gokrazy-azure/imds"
 	"github.com/siikanen/gokrazy-azure/kmsg"
 )
 
@@ -27,7 +28,7 @@ const doNotRestart = 125
 const retryEvery = 5 * time.Second
 
 func main() {
-	if !OnAzure("/") {
+	if !imds.OnAzure("/") {
 		kmsg.Print("azureready: not an Azure VM, nothing to report")
 		os.Exit(doNotRestart)
 	}

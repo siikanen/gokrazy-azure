@@ -8,8 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 )
 
@@ -22,17 +20,6 @@ const (
 	agentName       = "gokrazy-azureready"
 	maxResponseSize = 1 << 20
 )
-
-// azureAssetTag is the DMI chassis asset tag of every Azure VM. cloud-init
-// uses the same value to detect Azure. A Hyper-V VM elsewhere (or QEMU's
-// Hyper-V emulation) does not carry it.
-const azureAssetTag = "7783-7084-3265-9085-8269-3286-77"
-
-// OnAzure reports whether the machine whose /sys is under root is an Azure VM.
-func OnAzure(root string) bool {
-	b, err := os.ReadFile(filepath.Join(root, "sys/class/dmi/id/chassis_asset_tag"))
-	return err == nil && strings.TrimSpace(string(b)) == azureAssetTag
-}
 
 // GoalState holds the three values the ready report has to echo back.
 type GoalState struct {

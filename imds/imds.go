@@ -1,5 +1,5 @@
-// Package imds gets managed identity tokens from Azure's instance metadata
-// service.
+// Package imds tells whether this is an Azure VM and gets managed identity
+// tokens and the VM's user data from Azure's instance metadata service.
 package imds
 
 import (

@@ -6,8 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -69,30 +67,6 @@ func TestHealthReport(t *testing.T) {
 	}
 	if h.Incarnation != "3" || h.ContainerID != "c<1>" || h.InstanceID != "i&2" || h.State != "Ready" {
 		t.Errorf("got %+v from\n%s", h, b)
-	}
-}
-
-func TestOnAzure(t *testing.T) {
-	for _, tc := range []struct {
-		name, tag string
-		want      bool
-	}{
-		{"azure", azureAssetTag + "\n", true},
-		{"qemu", "\n", false},
-		{"other", "Default string\n", false},
-		{"absent", "", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			root := t.TempDir()
-			if tc.tag != "" {
-				d := filepath.Join(root, "sys/class/dmi/id")
-				os.MkdirAll(d, 0o755)
-				os.WriteFile(filepath.Join(d, "chassis_asset_tag"), []byte(tc.tag), 0o644)
-			}
-			if got := OnAzure(root); got != tc.want {
-				t.Errorf("OnAzure = %v, want %v", got, tc.want)
-			}
-		})
 	}
 }
 
