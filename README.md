@@ -250,9 +250,18 @@ identity, so no secret is in the image.
 
 Flags: `-endpoint` (the DCR's logs ingestion URL), `-dcr` (its immutable id),
 `-stream` (its input stream, `Custom-<table>`), and `-client-id` when the VM
-has more than one identity. Without `-endpoint` it says so and exits with
-status 125, which gokrazy does not restart; leave the syslog target out of
-such an image. For example, in the gok instance's `config.json`:
+has more than one identity. Without `-endpoint`, once it runs as uid 2003 it
+reads the VM's user data (retrying every 5 s) and takes the endpoint and DCR
+from its `logs` object, and the client id from `identity_client_id` when
+`-client-id` is not given:
+
+```json
+{"identity_client_id": "…", "logs": {"endpoint": "https://…", "dcr": "dcr-…"}}
+```
+
+Other keys are ignored. With no endpoint from either, it says so and exits
+with status 125, which gokrazy does not restart. For example, in the gok
+instance's `config.json`:
 
 ```json
 "github.com/siikanen/gokrazy-azure/cmd/logship": {
@@ -273,8 +282,17 @@ forge or flood shipped lines.
 Serial console lines:
 
 - `logship: listening on 127.0.0.1:5514 (uid 2003)`: once per boot.
-- `logship: no endpoint, not shipping`: built without `-endpoint`. A bad
-  flag also exits with 125, after `logship: <error>`.
+- `logship: no endpoint and not on Azure, not shipping`: no `-endpoint`
+  and no user data to read, before dropping privileges.
+- `logship: no endpoint, not shipping`: no `-endpoint` and no `logs` in the
+  user data.
+- `logship: user data: <error>`: the user data could not be read yet; at
+  most once a minute while it retries.
+- `logship: user data: <error>, not shipping`: the user data is not a JSON
+  object, or its `logs` has an endpoint that is not `https://` or no `dcr`.
+- `logship: logs in user data need -stream`: the image gives no `-stream`.
+- These lines but the retrying one end with exit status 125, as does a bad
+  flag, after `logship: <error>`.
 - `logship: first batch accepted (N records)`: once per boot, when Azure
   first takes a batch.
 - `logship: <error>, retrying in Ns`: a batch was not sent. The wait is 1 s,
