@@ -37,6 +37,13 @@ func plausible(t time.Time) (time.Time, error) {
 	return t, nil
 }
 
+// Plausible returns nil when t is from 2025 up to, not including, 2100, and
+// an error wrapping ErrImplausible otherwise.
+func Plausible(t time.Time) error {
+	_, err := plausible(t)
+	return err
+}
+
 // Find returns the device ("/dev/ptpN") of the PTP clock whose
 // sysRoot/class/ptp/ptpN/clock_name is "hyperv". sysRoot is "/sys".
 func Find(sysRoot string) (string, error) {

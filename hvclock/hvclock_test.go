@@ -66,3 +66,22 @@ func TestPlausible(t *testing.T) {
 		}
 	}
 }
+
+func TestPlausibleExported(t *testing.T) {
+	for _, c := range []struct {
+		t  time.Time
+		ok bool
+	}{
+		{time.Date(2024, 12, 31, 23, 59, 59, 0, time.UTC), false},
+		{time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC), true},
+		{time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC), false},
+	} {
+		err := Plausible(c.t)
+		switch {
+		case c.ok && err != nil:
+			t.Errorf("Plausible(%v) = %v, want nil", c.t, err)
+		case !c.ok && !errors.Is(err, ErrImplausible):
+			t.Errorf("Plausible(%v) = %v, want ErrImplausible", c.t, err)
+		}
+	}
+}

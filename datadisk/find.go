@@ -1,5 +1,6 @@
-// Package datadisk finds the Azure data disk at LUN 0, formats it only when
-// it is blank, and mounts it.
+// Package datadisk finds the data disk, formats it only when it is blank, and
+// mounts it. On Azure the data disk is the one at LUN 0; elsewhere it is the
+// one extra disk that is not the boot disk.
 package datadisk
 
 import (
