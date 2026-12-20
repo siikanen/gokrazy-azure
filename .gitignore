@@ -1,6 +1,4 @@
 .superpowers/
-kernel/vmlinuz
-kernel/lib/
 kernel/_build/gokr-rebuild-kernel
 kernel/_build/Dockerfile
 out/

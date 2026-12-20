@@ -9,10 +9,11 @@ tasks:
       - task --list
 
   test:
-    desc: Fast checks that need no build (Go tests, kernel config)
+    desc: Fast checks that need no build (Go tests, kernel config, the committed kernel)
     cmds:
       - go test ./...
       - scripts/check-kernel.sh config
+      - scripts/check-kernel.sh built
       # gokrazy's own packages are pinned by their committed go.mod/go.sum
       - git ls-files --error-unmatch gokrazy/hvdemo/builddir/github.com/gokrazy/gokrazy/go.sum gokrazy/hvdemo/builddir/github.com/gokrazy/gokrazy/cmd/dhcp/go.sum >/dev/null
 
