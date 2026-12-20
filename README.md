@@ -1,21 +1,22 @@
 # gokrazy-azure
 
-[gokrazy](https://gokrazy.org) on Azure: a Hyper-V-capable kernel, a bare
-image packed as a VHD Azure takes for upload, checked to boot the way an
-Azure Generation 2 VM boots it, and booted once on a real Azure VM (see
-[Azure test](#azure-test-2026-12-13)). It also has the pieces an appliance
-built on it needs on Azure: the ready report, finding the data disk, and
-shipping logs to Azure Monitor (see [Packages](#packages)).
+[gokrazy](https://gokrazy.org) on Azure.
 
 gokrazy's stock amd64 kernel (`gokrazy/kernel.amd64`) has no Hyper-V drivers,
 so it cannot see the disk or network of an Azure VM. This repository builds
-that same kernel with the Hyper-V drivers added.
+that same kernel with the Hyper-V drivers added and packs a bare gokrazy
+image as a VHD that Azure takes for upload. Local checks boot the image in
+QEMU the way an Azure Generation 2 VM boots it, and it has booted once on a
+real Azure VM. [docs/testing.md](docs/testing.md) has both.
+
+The repository also has what an appliance built on this image needs on
+Azure: the ready report, finding the data disk, and shipping logs to Azure
+Monitor (see [Packages](#packages)).
 
 ## Build
 
-Needs Go, Docker (for the kernel build), QEMU
-with KVM, `jq`, Nix (only to fetch the OVMF UEFI firmware) and
-[Task](https://taskfile.dev).
+The build needs Go, Docker (for the kernel build), QEMU with KVM, `jq`, Nix
+(only to fetch the OVMF UEFI firmware) and [Task](https://taskfile.dev).
 
 ```sh
 task test   # Go tests and the kernel config check, no build
@@ -31,123 +32,29 @@ The steps one by one:
 | `task boot` | Boots the VHD in QEMU with the disk on SCSI, on NVMe, and on SCSI under plain KVM | `out/boot-scsi.log`, `out/boot-nvme.log`, `out/boot-kvm.log` |
 | `task ui` | Builds a local test image with gokrazy's web UI on, boots it and checks the UI answers | `out/hvdemo-ui.vhd`, `out/http-password.txt`, `out/boot-ui.log` |
 
-### Looking at the running image
-
-The Azure image (`out/hvdemo.vhd`) has no network access: with
-`Update.NoPassword` gokrazy serves its web UI only on a socket inside the VM.
-To see it, build the separate test image and keep it running:
-
-```sh
-HOLD=1 task ui
-```
-
-Then open <http://127.0.0.1:8080/> (user `gokrazy`, password in
-`out/http-password.txt`). It lists the services, their logs and the
-kernel log. QEMU forwards the port to localhost only; `UI_PORT` picks another.
-
-The test image is for this machine only. Its UI also accepts updates, so
-never upload it to Azure, where it would answer on the VM's private address.
-Don't build it in CI either: gok prints the URL with the password in it.
-
-## What the checks prove
-
-- **`scripts/check-kernel.sh built`**: the Hyper-V bus, disk, network, utility,
-  PCI and MANA drivers and the PTP clock driver (`CONFIG_PTP_1588_CLOCK`,
-  which `hvclock` needs for the host's `hyperv` clock) are built into the
-  kernel (not modules: gokrazy loads none by itself), and upstream's virtio
-  and NVMe drivers are still there. Because it looks at the built kernel, it
-  catches options the kernel's `olddefconfig` drops without an error.
-- **`scripts/check-kernel.sh config`**: every option of our Hyper-V block,
-  PTP included, is in the vendored config text, and the block is there
-  exactly once. It checks the text only, before any build.
-- **`scripts/check-vhd.sh`**: the VHD is fixed-size with a whole number of MiB,
-  as Azure requires for upload.
-- **`scripts/boot-check.sh`**: under UEFI firmware (Gen2 has no BIOS) and with
-  Hyper-V CPU enlightenments, the kernel reports
-  `Hypervisor detected: Microsoft Hyper-V`, negotiates with QEMU's VMBus
-  (`hv_vmbus: Vmbus version`) and finds the Hyper-V balloon device on it
-  (`hvprobe: vmbus 1 devices`), which gokrazy's stock kernel cannot. It finds
-  its root file system by PARTUUID on SCSI and on NVMe, and `hvprobe` reports
-  once and stays up, also with no network. In `ui` mode it also fetches the
-  web UI's status page through the network card, which proves DHCP worked.
-  In `kvm` mode it boots without Hyper-V emulation (`-cpu host`, no VMBus),
-  as on Proxmox or another KVM host: the kernel must not report Hyper-V, and
-  `hvprobe` must still reach `hvprobe: ready` once.
-
-What they do **not** prove: QEMU has no Hyper-V synthetic disk (storvsc) or
-NIC (netvsc), so the local checks cannot show Azure's disk and NIC attach;
-the Azure test below did. The NVMe run proves only that the root file system
-is found by PARTUUID: on Azure, NVMe disks sit behind Hyper-V's virtual PCI
-(`pci-hyperv`), which QEMU does not provide, and no Azure test has covered
-an NVMe size yet.
-
-## Azure test (2026-12-13)
-
-`out/hvdemo.vhd` (the image without the web UI) booted on a real Azure VM.
-
-**Setup.** Resource group `rg-nb-dev`, North Europe, `Standard_D2ads_v5`,
-Generation 2, security type Standard (Secure Boot off), accelerated
-networking off, no public IP, a network security group with no inbound
-rules, boot diagnostics on with managed storage. The VM was created from the
-uploaded disk directly (`--attach-os-disk`), which makes it specialized:
-Azure expects no "ready" report from it. The resources were deleted after
-the test.
-
-```sh
-az disk create -g RG -n DISK --upload-type Upload \
-  --upload-size-bytes "$(stat -c %s out/hvdemo.vhd)" --sku Standard_LRS \
-  --os-type Linux --hyper-v-generation V2
-SAS=$(az disk grant-access -g RG -n DISK --access-level Write \
-  --duration-in-seconds 3600 --query accessSAS -o tsv)   # accessSAS, not accessSas
-azcopy copy out/hvdemo.vhd "$SAS" --blob-type PageBlob
-az disk revoke-access -g RG -n DISK
-az vm create -g RG -n VM --attach-os-disk DISK --os-type linux \
-  --size Standard_D2ads_v5 --security-type Standard \
-  --vnet-name VNET --subnet default --nsg "" --public-ip-address "" \
-  --accelerated-networking false
-az vm boot-diagnostics enable -g RG -n VM   # then restart, to log a whole boot
-az vm boot-diagnostics get-boot-log -g RG -n VM | jq -r .
-```
-
-**Results**, from the serial log:
-
-- Firmware `Hyper-V UEFI Release v4.1`, `Secure boot disabled`,
-  `Hypervisor detected: Microsoft Hyper-V`, `hv_vmbus: Vmbus version:5.3`.
-- Disk: `hv_storvsc` attached both Azure disks (`Msft Virtual Disk`): `sda`,
-  the OS disk, and `sdb`, the VM's temporary disk. The root file system
-  mounted from `sda2` by PARTUUID.
-- Network: `hv_netvsc` registered and `hvprobe` reported `net eth0 lo`.
-- `hv_utils` loaded heartbeat, shutdown and time sync, so the portal can see
-  the VM is alive and shut it down cleanly.
-- `hvprobe: vmbus 12 devices`, then `hvprobe: ready` once and no restarts.
-  The VM stayed at "Provisioning succeeded" and running.
-
-**Not yet observed:** `hvprobe` also prints `hvprobe: ptp <names>`, the name
-of every PTP clock. On Azure the expected line is `hvprobe: ptp hyperv`
-(possibly with other names too); that is what `hvclock` follows. The Azure
-test above predates this line, so it has not been seen on Azure yet. In QEMU
-it shows whatever QEMU offers, or `none`.
-
-**Not shown:** whether `eth0` got an address. gokrazy's DHCP client does not
-log to the serial console, and without an Azure agent Azure does not show
-the guest's address. Also seen: `randomd` cannot save its seed because
-`/perm` is not formatted, and the upstream kernel argument `rootdelay=10`
-costs about 10 seconds per boot.
+`task ui` builds a test image for this machine only. Never upload it to
+Azure. [docs/testing.md](docs/testing.md) says what each check proves and how
+to look at the running image.
 
 ## Deploying to Azure
 
-- Create the image definition as **Generation 2**.
+- Create the image definition as Generation 2.
 - The image is not signed for Secure Boot. Azure creates new Gen2 VMs with
   Trusted Launch and Secure Boot on by default, and this image does not boot
-  there: choose security type **Standard**, or turn Secure Boot off.
+  there: choose security type Standard, or turn Secure Boot off.
 - Keep accelerated networking off: on sizes like `Dadsv5` it adds a Mellanox
   NIC, whose driver the kernel does not have (MANA, used by the newer sizes,
   is included but untested).
-- The image can be used as **specialized** (or the disk attached directly),
-  or as **generalized**, which needs the "ready" report: without it Azure
+- The image can be used as specialized (or the disk attached directly),
+  or as generalized, which needs the "ready" report: without it Azure
   reboots the VM after provisioning times out. `cmd/azureready` sends that
   report, but no Azure test has run with it yet, so specialized is the
   proven path.
+
+Not done yet: the base image's `/perm` partition (left unformatted; the
+build prints the `mkfs.ext4` command), NVMe data disks, and IPv6 (the image
+has only gokrazy's DHCPv4 client, and the
+[Azure test](docs/testing.md#azure-test-2026-12-13) was IPv4 only).
 
 ### The ready report (`cmd/azureready`)
 
@@ -168,10 +75,6 @@ Serial console lines to expect:
   then one a minute.
 - `azureready: not an Azure VM, nothing to report`: the QEMU boot checks
   require this line, once.
-
-Also not done yet: the base image's `/perm` partition (left unformatted; the
-build prints the `mkfs.ext4` command), NVMe data disks, and IPv6 (the image
-has only gokrazy's DHCPv4 client; the Azure test was IPv4 only).
 
 ## Packages
 
@@ -274,7 +177,7 @@ On Azure it needs a Log Analytics workspace with a custom table of those four
 columns, a DCR of `"kind": "Direct"` that maps the stream to it (Microsoft's
 [Logs Ingestion API
 tutorial](https://learn.microsoft.com/azure/azure-monitor/logs/tutorial-logs-ingestion-api)),
-and a user-assigned identity on the VM with **Monitoring Metrics Publisher**
+and a user-assigned identity on the VM with Monitoring Metrics Publisher
 on that DCR and no other role: any process on the VM can get its token from
 IMDS. Any process on the VM can also send to `127.0.0.1:5514`, so it can
 forge or flood shipped lines.
@@ -316,10 +219,8 @@ Limits:
   while), the oldest are dropped, and the next batch Azure takes starts with
   the record `logship: dropped N lines`.
 
-In QEMU, run `tools/fakemonitor` on the host and pass `logship`
-`-endpoint=http://10.0.2.2:PORT -dcr=dcr-test -imds-url=http://10.0.2.2:PORT`
-with any `-stream`: it hands out a fake token and writes every record it
-gets to `-out` as JSON lines.
+To try `logship` in QEMU against `tools/fakemonitor`, see
+[docs/testing.md](docs/testing.md#testing-logship-in-qemu).
 
 ### Key Vault signer (`keyvault`)
 
@@ -387,6 +288,7 @@ repository), not committed, so build against a checkout.
 | `tools/fakemonitor` | Stands in for IMDS and Azure Monitor in a QEMU boot check |
 | `tools/fakevault` | Stands in for IMDS (tokens and user data) and Azure Key Vault in a QEMU boot check |
 | `scripts/` | The build and check scripts |
+| `docs/testing.md` | What the checks prove, and the Azure test |
 | `versions.env` | Upstream pins |
 
 ## Updating
