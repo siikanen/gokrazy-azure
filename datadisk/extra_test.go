@@ -142,6 +142,20 @@ func TestFindExtra(t *testing.T) {
 			noExtra: true,
 		},
 		{
+			// Proxmox's cloud-init drive: a removable CD with a medium in it.
+			name: "a removable drive with a medium, besides one extra disk",
+			disks: []blockDev{
+				bootSda,
+				{
+					name: "sr0", devPath: "pci0000:00/0000:00:01.1/ata2/host1/target1:0:0/1:0:0:0/block/sr0", majMin: "11:0",
+					removable: "1", size: "8192",
+				},
+				sdb,
+			},
+			rootDev: "8:2",
+			want:    "/dev/sdb",
+		},
+		{
 			name:    "two extra disks",
 			disks:   []blockDev{bootSda, sdc, sdb},
 			rootDev: "8:2",
