@@ -286,9 +286,6 @@ tagged together:
 | `github.com/siikanen/gokrazy-azure` | `vX.Y.Z` | The packages, the tools and the scripts |
 | `github.com/siikanen/gokrazy-azure/kernel` | `kernel/vX.Y.Z` | The kernel package: `vmlinuz`, `lib/`, `cmdline.txt` |
 
-The repository is private, so Go must fetch it from GitHub directly: set
-`GOPRIVATE=github.com/siikanen/*` and give git credentials for GitHub.
-
 `go list -m -f '{{.Dir}}' github.com/siikanen/gokrazy-azure` prints where Go
 keeps the module. Files there are read-only and have lost their executable
 bit, so run the scripts from there with `bash`, for example
