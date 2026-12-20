@@ -12,4 +12,5 @@ if ((size % 1048576 != 0)); then
 fi
 rm -f "$out"
 qemu-img convert -f raw -O vpc -o subformat=fixed,force_size=on "$in" "$out"
-"$(dirname "${BASH_SOURCE[0]}")/check-vhd.sh" "$out"
+# Through bash: in Go's module cache this file has no executable bit.
+bash "$(dirname "${BASH_SOURCE[0]}")/check-vhd.sh" "$out"
