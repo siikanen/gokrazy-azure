@@ -38,7 +38,9 @@ const (
 // Fake serves IMDS's token and compute metadata routes and Key Vault's key
 // and secret routes for the keys and secrets it holds. Versions of a key are
 // fake0001, fake0002, … in the order they were added; a key's created time
-// is that number. A name or version it does not hold answers 404.
+// is that number. Each version has a kind, which its bundles report: its kty
+// ("EC-HSM" or "EC") and whether it is exportable. A name or version it does
+// not hold answers 404.
 // As the real services do, it answers 400 to a token request whose resource
 // is not https://vault.azure.net, to a metadata request without
 // api-version 2021-01-01, and to a Key Vault request whose api-version is
@@ -47,7 +49,7 @@ type Fake struct {
 	mux *http.ServeMux
 
 	mu         sync.Mutex
-	keys       map[string][]*ecdsa.PrivateKey // versions, oldest first
+	keys       map[string][]keyVersion // oldest first
 	secrets    map[string]string
 	userData   []byte
 	deny       map[Op]int
@@ -57,6 +59,13 @@ type Fake struct {
 	failStatus int
 	retryAfter string
 	wrongKey   bool
+}
+
+// keyVersion is one version of a key, and its kind.
+type keyVersion struct {
+	key        *ecdsa.PrivateKey
+	kty        string // "EC-HSM" or "EC"
+	exportable bool
 }
 
 // curves maps Key Vault's curve names to the curve and its signing hash.
@@ -84,7 +93,7 @@ func curveName(c elliptic.Curve) string {
 func Empty() *Fake {
 	f := &Fake{
 		mux:     http.NewServeMux(),
-		keys:    map[string][]*ecdsa.PrivateKey{},
+		keys:    map[string][]keyVersion{},
 		secrets: map[string]string{},
 		deny:    map[Op]int{},
 	}
@@ -109,19 +118,30 @@ func New(key *ecdsa.PrivateKey) *Fake {
 }
 
 // AddKey stores key, which must be on P-256, P-384 or P-521, as the newest
-// version of the key called name, and returns that version.
+// version of the key called name, an HSM key that cannot be exported, and
+// returns that version.
 func (f *Fake) AddKey(name string, key *ecdsa.PrivateKey) (version string) {
-	return versionName(f.addKey(name, key))
+	return f.AddKeyOfKind(name, key, "EC-HSM", false)
 }
 
-// addKey is AddKey, returning the version's number.
-func (f *Fake) addKey(name string, key *ecdsa.PrivateKey) int {
-	if curveName(key.Curve) == "" {
+// AddKeyOfKind is AddKey for a key of type kty, "EC-HSM" or "EC", that can
+// be exported when exportable is true.
+func (f *Fake) AddKeyOfKind(name string, key *ecdsa.PrivateKey, kty string, exportable bool) (version string) {
+	return versionName(f.addKey(name, keyVersion{key: key, kty: kty, exportable: exportable}))
+}
+
+// addKey stores v as the newest version of the key called name and returns
+// the version's number.
+func (f *Fake) addKey(name string, v keyVersion) int {
+	if curveName(v.key.Curve) == "" {
 		panic("kvfake: key not on P-256, P-384 or P-521")
+	}
+	if v.kty != "EC-HSM" && v.kty != "EC" {
+		panic("kvfake: key type not EC-HSM or EC")
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.keys[name] = append(f.keys[name], key)
+	f.keys[name] = append(f.keys[name], v)
 	return len(f.keys[name])
 }
 
@@ -186,24 +206,33 @@ func (f *Fake) changed() {
 }
 
 // snapshot is the JSON form of Snapshot: each key's versions, oldest first,
-// as PKCS #8 PEM, and the secrets.
+// as PKCS #8 PEM, their kinds in the same order, and the secrets. A key
+// without kinds (a snapshot from before kinds were kept) holds HSM keys that
+// cannot be exported.
 type snapshot struct {
 	Keys    map[string][]string `json:"keys"`
+	Kinds   map[string][]kind   `json:"kinds,omitempty"`
 	Secrets map[string]string   `json:"secrets"`
+}
+
+type kind struct {
+	Kty        string `json:"kty"`
+	Exportable bool   `json:"exportable"`
 }
 
 // Snapshot returns the keys and secrets as JSON, for Restore.
 func (f *Fake) Snapshot() ([]byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	s := snapshot{Keys: map[string][]string{}, Secrets: f.secrets}
+	s := snapshot{Keys: map[string][]string{}, Kinds: map[string][]kind{}, Secrets: f.secrets}
 	for name, versions := range f.keys {
-		for _, k := range versions {
-			der, err := x509.MarshalPKCS8PrivateKey(k)
+		for _, v := range versions {
+			der, err := x509.MarshalPKCS8PrivateKey(v.key)
 			if err != nil {
 				return nil, err
 			}
 			s.Keys[name] = append(s.Keys[name], string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})))
+			s.Kinds[name] = append(s.Kinds[name], kind{Kty: v.kty, Exportable: v.exportable})
 		}
 	}
 	return json.MarshalIndent(s, "", "  ")
@@ -217,6 +246,10 @@ func Restore(data []byte) (*Fake, error) {
 	}
 	f := Empty()
 	for name, versions := range s.Keys {
+		kinds := s.Kinds[name]
+		if kinds != nil && len(kinds) != len(versions) {
+			return nil, fmt.Errorf("kvfake: key %s: %d versions but %d kinds", name, len(versions), len(kinds))
+		}
 		for i, p := range versions {
 			block, _ := pem.Decode([]byte(p))
 			if block == nil || block.Type != "PRIVATE KEY" {
@@ -230,7 +263,14 @@ func Restore(data []byte) (*Fake, error) {
 			if !ok || curveName(ek.Curve) == "" {
 				return nil, fmt.Errorf("kvfake: key %s version %d: not an EC key on P-256, P-384 or P-521", name, i+1)
 			}
-			f.keys[name] = append(f.keys[name], ek)
+			v := keyVersion{key: ek, kty: "EC-HSM"}
+			if kinds != nil {
+				v.kty, v.exportable = kinds[i].Kty, kinds[i].Exportable
+			}
+			if v.kty != "EC-HSM" && v.kty != "EC" {
+				return nil, fmt.Errorf("kvfake: key %s version %d: key type %q, want EC-HSM or EC", name, i+1, v.kty)
+			}
+			f.keys[name] = append(f.keys[name], v)
 		}
 	}
 	for name, v := range s.Secrets {
@@ -334,21 +374,22 @@ func keyNotFound(w http.ResponseWriter) {
 	http.Error(w, `{"error":{"code":"KeyNotFound"}}`, http.StatusNotFound)
 }
 
-// lookup returns version of the key called name, and its version number;
-// version "" means the newest. It returns nil when there is no such key.
-func (f *Fake) lookup(name, version string) (*ecdsa.PrivateKey, int) {
+// lookup returns the version called ver of the key called name, and its
+// number; ver "" means the newest. It returns nil when there is no such key.
+func (f *Fake) lookup(name, ver string) (*keyVersion, int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	versions := f.keys[name]
 	if len(versions) == 0 {
 		return nil, 0
 	}
-	if version == "" {
-		return versions[len(versions)-1], len(versions)
+	if ver == "" {
+		v := versions[len(versions)-1]
+		return &v, len(versions)
 	}
-	for i, k := range versions {
-		if versionName(i+1) == version {
-			return k, i + 1
+	for i, v := range versions {
+		if versionName(i+1) == ver {
+			return &v, i + 1
 		}
 	}
 	return nil, 0
@@ -359,7 +400,8 @@ func kid(r *http.Request, name string, n int) string {
 }
 
 // bundle writes version n of the key called name as Key Vault's KeyBundle.
-func bundle(w http.ResponseWriter, r *http.Request, name string, n int, key *ecdsa.PrivateKey) {
+func bundle(w http.ResponseWriter, r *http.Request, name string, n int, v *keyVersion) {
+	key := v.key
 	pt, err := key.PublicKey.Bytes() // 0x04 || X || Y
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -370,13 +412,13 @@ func bundle(w http.ResponseWriter, r *http.Request, name string, n int, key *ecd
 	json.NewEncoder(w).Encode(map[string]any{
 		"key": map[string]any{
 			"kid":     kid(r, name, n),
-			"kty":     "EC-HSM",
+			"kty":     v.kty,
 			"crv":     curveName(key.Curve),
 			"key_ops": []string{"sign", "verify"},
 			"x":       b64(pt[1 : 1+size]),
 			"y":       b64(pt[1+size:]),
 		},
-		"attributes": map[string]any{"enabled": true, "exportable": false, "created": n},
+		"attributes": map[string]any{"enabled": true, "exportable": v.exportable, "created": n},
 	})
 }
 
@@ -419,8 +461,11 @@ func (f *Fake) versions(w http.ResponseWriter, r *http.Request) {
 
 func (f *Fake) create(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Kty string `json:"kty"`
-		Crv string `json:"crv"`
+		Kty        string `json:"kty"`
+		Crv        string `json:"crv"`
+		Attributes struct {
+			Exportable bool `json:"exportable"`
+		} `json:"attributes"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -437,9 +482,10 @@ func (f *Fake) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("name")
-	n := f.addKey(name, key)
+	v := keyVersion{key: key, kty: req.Kty, exportable: req.Attributes.Exportable}
+	n := f.addKey(name, v)
 	f.changed()
-	bundle(w, r, name, n, key)
+	bundle(w, r, name, n, &v)
 }
 
 func secretID(r *http.Request, name string) string {
@@ -492,11 +538,12 @@ func (f *Fake) sign(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("name")
-	key, n := f.lookup(name, r.PathValue("version"))
-	if key == nil {
+	v, n := f.lookup(name, r.PathValue("version"))
+	if v == nil {
 		keyNotFound(w)
 		return
 	}
+	key := v.key
 	var req struct {
 		Alg   string `json:"alg"`
 		Value string `json:"value"`

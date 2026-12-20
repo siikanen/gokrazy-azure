@@ -560,18 +560,82 @@ func TestLatestKey(t *testing.T) {
 		if r.Method != "GET" || r.URL.Path != "/keys/root-ca" || r.URL.Query().Get("api-version") != "7.4" {
 			t.Errorf("request %s %s", r.Method, r.URL)
 		}
-		json.NewEncoder(w).Encode(bundle(t, &testKey.PublicKey, "v2"))
+		b := bundle(t, &testKey.PublicKey, "v2")
+		b["attributes"] = map[string]any{"enabled": true, "exportable": false}
+		json.NewEncoder(w).Encode(b)
 	}))
 	defer srv.Close()
-	got, pub, err := client(srv, new(sleeps)).LatestKey(context.Background(), "root-ca")
+	got, err := client(srv, new(sleeps)).LatestKey(context.Background(), "root-ca")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != (keyvault.KeyRef{Name: "root-ca", Version: "v2"}) {
-		t.Errorf("KeyRef = %+v", got)
+	if got.Ref != (keyvault.KeyRef{Name: "root-ca", Version: "v2"}) {
+		t.Errorf("Ref = %+v", got.Ref)
 	}
-	if p, ok := pub.(*ecdsa.PublicKey); !ok || !p.Equal(&testKey.PublicKey) {
-		t.Errorf("public key = %v", pub)
+	if p, ok := got.Public.(*ecdsa.PublicKey); !ok || !p.Equal(&testKey.PublicKey) {
+		t.Errorf("public key = %v", got.Public)
+	}
+	if got.Type != "EC-HSM" || got.Exportable {
+		t.Errorf("Type = %q, Exportable = %v, want EC-HSM, false", got.Type, got.Exportable)
+	}
+}
+
+// TestKeyInfoTellsTypeAndExportable reads a key's type and whether it can be
+// exported, from LatestKey and from KeyInfo for one version.
+func TestKeyInfoTellsTypeAndExportable(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		kty        string
+		attributes map[string]any // nil: the bundle has none
+		exportable bool
+	}{
+		{"HSM key", "EC-HSM", map[string]any{"enabled": true, "exportable": false}, false},
+		{"software key", "EC", map[string]any{"enabled": true, "exportable": false}, false},
+		{"exportable HSM key", "EC-HSM", map[string]any{"enabled": true, "exportable": true}, true},
+		{"no attributes", "EC-HSM", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var paths []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				paths = append(paths, r.URL.Path)
+				b := bundle(t, &testKey.PublicKey, "v3")
+				b["key"].(map[string]any)["kty"] = tc.kty
+				if tc.attributes != nil {
+					b["attributes"] = tc.attributes
+				}
+				json.NewEncoder(w).Encode(b)
+			}))
+			defer srv.Close()
+			c := client(srv, new(sleeps))
+			latest, err := c.LatestKey(context.Background(), "root-ca")
+			if err != nil {
+				t.Fatal(err)
+			}
+			one, err := c.KeyInfo(context.Background(), keyvault.KeyRef{Name: "root-ca", Version: "v3"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, got := range []keyvault.KeyInfo{latest, one} {
+				if got.Ref != (keyvault.KeyRef{Name: "root-ca", Version: "v3"}) || got.Type != tc.kty || got.Exportable != tc.exportable {
+					t.Errorf("KeyInfo = %+v, want type %q exportable %v", got, tc.kty, tc.exportable)
+				}
+				if p, ok := got.Public.(*ecdsa.PublicKey); !ok || !p.Equal(&testKey.PublicKey) {
+					t.Errorf("public key = %v", got.Public)
+				}
+			}
+			if want := []string{"/keys/root-ca", "/keys/root-ca/v3"}; !reflect.DeepEqual(paths, want) {
+				t.Errorf("paths = %v, want %v", paths, want)
+			}
+		})
+	}
+}
+
+func TestKeyInfoNeedsAVersion(t *testing.T) {
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests++ }))
+	defer srv.Close()
+	if _, err := client(srv, new(sleeps)).KeyInfo(context.Background(), keyvault.KeyRef{Name: "root-ca"}); err == nil || requests != 0 {
+		t.Errorf("err = %v, requests = %d", err, requests)
 	}
 }
 
@@ -580,7 +644,7 @@ func TestLatestKeyNotFound(t *testing.T) {
 		http.Error(w, `{"error":{"code":"KeyNotFound"}}`, http.StatusNotFound)
 	}))
 	defer srv.Close()
-	_, _, err := client(srv, new(sleeps)).LatestKey(context.Background(), "root-ca")
+	_, err := client(srv, new(sleeps)).LatestKey(context.Background(), "root-ca")
 	if !errors.Is(err, keyvault.ErrNotFound) {
 		t.Errorf("err = %v, want ErrNotFound", err)
 	}

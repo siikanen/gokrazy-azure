@@ -339,14 +339,59 @@ func kidRef(name, kid string) (KeyRef, error) {
 	return KeyRef{Name: name, Version: version}, nil
 }
 
-// LatestKey returns the newest version of the key called name, and its
-// public half. A key that does not exist is ErrNotFound.
-func (c *Client) LatestKey(ctx context.Context, name string) (KeyRef, crypto.PublicKey, error) {
-	var b struct{ Key jwk }
-	if err := c.call(ctx, "GET", "keys/"+url.PathEscape(name), nil, &b, 0); err != nil {
-		return KeyRef{}, nil, err
+// KeyInfo describes one version of a key.
+type KeyInfo struct {
+	Ref        KeyRef
+	Public     crypto.PublicKey
+	Type       string // Key Vault's kty: "EC-HSM" for an HSM key, "EC" for a software key
+	Exportable bool   // the key's attributes.exportable; false when the vault does not say
+}
+
+// keyBundle is the part of Key Vault's KeyBundle this package reads.
+type keyBundle struct {
+	Key        jwk `json:"key"`
+	Attributes struct {
+		Exportable bool `json:"exportable"`
+	} `json:"attributes"`
+}
+
+// info is b as a KeyInfo for the key called name.
+func (b keyBundle) info(name string) (KeyInfo, error) {
+	ref, pub, err := b.Key.refAndPublicKey(name)
+	if err != nil {
+		return KeyInfo{}, err
 	}
-	return b.Key.refAndPublicKey(name)
+	return KeyInfo{Ref: ref, Public: pub, Type: b.Key.Kty, Exportable: b.Attributes.Exportable}, nil
+}
+
+// LatestKey describes the newest version of the key called name. A key that
+// does not exist is ErrNotFound.
+func (c *Client) LatestKey(ctx context.Context, name string) (KeyInfo, error) {
+	var b keyBundle
+	if err := c.call(ctx, "GET", "keys/"+url.PathEscape(name), nil, &b, 0); err != nil {
+		return KeyInfo{}, err
+	}
+	return b.info(name)
+}
+
+// KeyInfo describes the given version of a key. It fails when key.Version
+// is empty. A key or version that does not exist is ErrNotFound.
+func (c *Client) KeyInfo(ctx context.Context, key KeyRef) (KeyInfo, error) {
+	if key.Name == "" || key.Version == "" {
+		return KeyInfo{}, errors.New("keyvault: a key name and version are required")
+	}
+	var b keyBundle
+	if err := c.call(ctx, "GET", "keys/"+url.PathEscape(key.Name)+"/"+url.PathEscape(key.Version), nil, &b, 0); err != nil {
+		return KeyInfo{}, err
+	}
+	info, err := b.info(key.Name)
+	if err != nil {
+		return KeyInfo{}, err
+	}
+	if info.Ref != key {
+		return KeyInfo{}, fmt.Errorf("keyvault: asked for version %s of key %s, got %s", key.Version, key.Name, info.Ref.Version)
+	}
+	return info, nil
 }
 
 // maxVersionPages bounds how many pages KeyVersions reads.

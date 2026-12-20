@@ -215,7 +215,7 @@ func TestEmptyVaultCreateThenLoad(t *testing.T) {
 	if _, err := c.GetSecret(ctx, "r"); !errors.Is(err, keyvault.ErrNotFound) {
 		t.Errorf("GetSecret on an empty vault: %v", err)
 	}
-	if _, _, err := c.LatestKey(ctx, "r"); !errors.Is(err, keyvault.ErrNotFound) {
+	if _, err := c.LatestKey(ctx, "r"); !errors.Is(err, keyvault.ErrNotFound) {
 		t.Errorf("LatestKey on an empty vault: %v", err)
 	}
 	ref, pub, err := c.CreateECKey(ctx, "r", "P-384")
@@ -225,12 +225,12 @@ func TestEmptyVaultCreateThenLoad(t *testing.T) {
 	if ref != (keyvault.KeyRef{Name: "r", Version: "fake0001"}) {
 		t.Errorf("created %+v", ref)
 	}
-	latest, lpub, err := c.LatestKey(ctx, "r")
+	latest, err := c.LatestKey(ctx, "r")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if latest != ref || !lpub.(*ecdsa.PublicKey).Equal(pub) {
-		t.Errorf("LatestKey = %+v %v, want %+v %v", latest, lpub, ref, pub)
+	if latest.Ref != ref || !latest.Public.(*ecdsa.PublicKey).Equal(pub) || latest.Type != "EC-HSM" || latest.Exportable {
+		t.Errorf("LatestKey = %+v, want %+v %v, an EC-HSM key that cannot be exported", latest, ref, pub)
 	}
 	if err := c.SetSecret(ctx, "r", "PEM", "application/x-pem-file"); err != nil {
 		t.Fatal(err)
@@ -327,7 +327,7 @@ func TestDeny(t *testing.T) {
 	}
 
 	f.Deny(OpGetKey, 403)
-	if _, _, err := c.LatestKey(ctx, "r"); !errors.Is(err, keyvault.ErrForbidden) {
+	if _, err := c.LatestKey(ctx, "r"); !errors.Is(err, keyvault.ErrForbidden) {
 		t.Errorf("denied LatestKey: %v", err)
 	}
 	if _, err := c.KeyVersions(ctx, "r"); !errors.Is(err, keyvault.ErrForbidden) {
@@ -337,7 +337,7 @@ func TestDeny(t *testing.T) {
 		t.Errorf("denied Signer: %v", err)
 	}
 	f.Deny(OpGetKey, 0)
-	if _, _, err := c.LatestKey(ctx, "r"); err != nil {
+	if _, err := c.LatestKey(ctx, "r"); err != nil {
 		t.Errorf("LatestKey after Deny(0): %v", err)
 	}
 }
@@ -362,10 +362,11 @@ func TestSnapshotRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	gc, _ := vault(t, g)
-	ref, gpub, err := gc.LatestKey(ctx, "r")
-	if err != nil || ref.Version != "fake0001" || !gpub.(*ecdsa.PublicKey).Equal(pub) {
-		t.Fatalf("restored LatestKey = %+v %v, %v", ref, gpub, err)
+	info, err := gc.LatestKey(ctx, "r")
+	if err != nil || info.Ref.Version != "fake0001" || !info.Public.(*ecdsa.PublicKey).Equal(pub) {
+		t.Fatalf("restored LatestKey = %+v, %v", info, err)
 	}
+	ref := info.Ref
 	if v, err := gc.GetSecret(ctx, "r"); err != nil || v != "PEM" {
 		t.Errorf("restored GetSecret = %q, %v", v, err)
 	}
@@ -374,6 +375,75 @@ func TestSnapshotRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	signs(t, s, pub.(*ecdsa.PublicKey))
+}
+
+// TestKeyKinds stores a software key and an exportable HSM key next to an
+// ordinary one; the bundles say what each is, and Snapshot and Restore keep
+// it.
+func TestKeyKinds(t *testing.T) {
+	f := Empty()
+	hsm, soft, exp := p384(t), p384(t), p384(t)
+	if v := f.AddKey("r", hsm); v != "fake0001" {
+		t.Errorf("AddKey = %q", v)
+	}
+	if v := f.AddKeyOfKind("r", soft, "EC", false); v != "fake0002" {
+		t.Errorf("AddKeyOfKind EC = %q", v)
+	}
+	if v := f.AddKeyOfKind("r", exp, "EC-HSM", true); v != "fake0003" {
+		t.Errorf("AddKeyOfKind exportable = %q", v)
+	}
+	want := []struct {
+		version    string
+		key        *ecdsa.PrivateKey
+		kty        string
+		exportable bool
+	}{
+		{"fake0001", hsm, "EC-HSM", false},
+		{"fake0002", soft, "EC", false},
+		{"fake0003", exp, "EC-HSM", true},
+	}
+	check := func(name string, f *Fake) {
+		c, _ := vault(t, f)
+		ctx := context.Background()
+		for _, w := range want {
+			got, err := c.KeyInfo(ctx, keyvault.KeyRef{Name: "r", Version: w.version})
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			if got.Type != w.kty || got.Exportable != w.exportable || !got.Public.(*ecdsa.PublicKey).Equal(&w.key.PublicKey) {
+				t.Errorf("%s: KeyInfo %s = %+v, want %s exportable %v", name, w.version, got, w.kty, w.exportable)
+			}
+		}
+		latest, err := c.LatestKey(ctx, "r")
+		if err != nil || latest.Ref.Version != "fake0003" || latest.Type != "EC-HSM" || !latest.Exportable {
+			t.Errorf("%s: LatestKey = %+v, %v", name, latest, err)
+		}
+	}
+	check("fake", f)
+	snap, err := f.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := Restore(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("restored", g)
+}
+
+// TestCreateKeepsTheKindAskedFor: a created key's bundle reports the kty and
+// exportable the request asked for.
+func TestCreateKeepsTheKindAskedFor(t *testing.T) {
+	f, srv := newFakeAndServer(t)
+	url := srv.URL + "/keys/r/create?api-version=7.4"
+	if resp := post(t, url, `{"kty":"EC","crv":"P-384","attributes":{"exportable":true}}`, authed); resp.StatusCode != http.StatusOK {
+		t.Fatalf("create: %s", resp.Status)
+	}
+	c, _ := vault(t, f)
+	got, err := c.LatestKey(context.Background(), "r")
+	if err != nil || got.Type != "EC" || !got.Exportable {
+		t.Errorf("LatestKey = %+v, %v, want an exportable EC key", got, err)
+	}
 }
 
 func TestUserData(t *testing.T) {
